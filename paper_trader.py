@@ -8,6 +8,13 @@ Zero external dependencies (stdlib sqlite3). Tracks:
   - Hourly Hyperliquid funding accrual
   - Stage 4 Margin Guard actions (WARN / TOP_UP from idle reserve / AUTO_TRIM / LIQUIDATE)
   - Structured local audit events (no Telegram required)
+  - Per-token share multipliers seen on the last run (entry blocked on change)
+  - Per-route state across runs (last gross spread, consecutive-signal count)
+
+Schema changes are applied in place by `_migrate()` (ALTER TABLE ADD COLUMN /
+CREATE TABLE IF NOT EXISTS only), so a ledger written by an older version keeps
+working: old positions get multiplier 1.0, raw_qty = qty and the conservative
+5% maintenance margin.
 """
 
 from __future__ import annotations
@@ -16,11 +23,48 @@ import json
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from executor import DualVenueExecutor, ExecutionLimits, PaperVenueAdapter
+from hl_info import CONSERVATIVE_MAINT_MARGIN_RATE
 from margin_guard import evaluate_short_margin
 from signals import evaluate_exit_signal
+
+SCHEMA_VERSION = 2
+
+# Columns added after the first released schema: (name, SQL type + default)
+POSITION_COLUMNS_V2 = [
+    ("raw_qty", "REAL"),
+    ("multiplier", "REAL NOT NULL DEFAULT 1.0"),
+    ("quote_source", "TEXT"),
+    ("max_leverage", "REAL"),
+    ("maint_margin_rate", f"REAL NOT NULL DEFAULT {CONSERVATIVE_MAINT_MARGIN_RATE}"),
+    ("realized_partial_usd", "REAL NOT NULL DEFAULT 0.0"),
+    ("last_trim_at", "TEXT"),
+    ("data_status", "TEXT NOT NULL DEFAULT 'OK'"),
+    ("stale_since", "TEXT"),
+    ("price_source", "TEXT NOT NULL DEFAULT 'mid'"),
+    ("delever_reason", "TEXT"),
+]
+
+SCHEMA_V2_TABLES = """
+CREATE TABLE IF NOT EXISTS token_multipliers (
+    address TEXT PRIMARY KEY,
+    chain TEXT NOT NULL,
+    symbol TEXT,
+    multiplier REAL NOT NULL,
+    source TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS route_state (
+    route_key TEXT PRIMARY KEY,
+    last_gross REAL,
+    last_net REAL,
+    consec INTEGER NOT NULL DEFAULT 0,
+    last_seen TEXT NOT NULL
+);
+"""
 
 
 SCHEMA = """
@@ -122,8 +166,68 @@ class PaperTrader:
         self.conn.row_factory = sqlite3.Row
         self.event_log_path = event_log_path
         self.conn.executescript(SCHEMA)
+        self._migrate()
         self._init_meta("reserve_usd", str(float(initial_reserve_usd)))
         self.conn.commit()
+
+    def _migrate(self) -> None:
+        """Bring an older ledger up to SCHEMA_VERSION without losing rows."""
+        have = {r["name"] for r in self.conn.execute("PRAGMA table_info(positions)").fetchall()}
+        for name, decl in POSITION_COLUMNS_V2:
+            if name not in have:
+                self.conn.execute(f"ALTER TABLE positions ADD COLUMN {name} {decl}")
+        self.conn.execute("UPDATE positions SET raw_qty = qty / multiplier WHERE raw_qty IS NULL AND multiplier > 0")
+        self.conn.executescript(SCHEMA_V2_TABLES)
+        self.conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('schema_version', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (str(SCHEMA_VERSION),),
+        )
+
+    # ------------------------------------------------------------------ state
+    def get_token_multiplier(self, address: str) -> float | None:
+        row = self.conn.execute("SELECT multiplier FROM token_multipliers WHERE address = ?",
+                                (address.lower(),)).fetchone()
+        return float(row["multiplier"]) if row else None
+
+    def record_token_multipliers(self, infos: dict[str, dict[str, Any]], now: datetime | None = None) -> dict[str, float]:
+        """
+        Store this run's multipliers and return {address: previous multiplier}
+        for every token whose multiplier changed since the last stored run.
+        """
+        ts = (now or _utcnow()).isoformat()
+        changed: dict[str, float] = {}
+        for addr, info in infos.items():
+            m = info.get("multiplier")
+            if not m:
+                continue
+            prev = self.get_token_multiplier(addr)
+            if prev is not None and abs(float(m) - prev) / prev > 1e-9:
+                changed[addr.lower()] = prev
+            self.conn.execute(
+                "INSERT INTO token_multipliers (address, chain, symbol, multiplier, source, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(address) DO UPDATE SET "
+                "multiplier = excluded.multiplier, source = excluded.source, updated_at = excluded.updated_at",
+                (addr.lower(), info.get("chain") or "", info.get("symbol"), float(m), info.get("source"), ts),
+            )
+        self.conn.commit()
+        return changed
+
+    def get_route_state(self, route_key: str) -> dict[str, Any] | None:
+        row = self.conn.execute("SELECT * FROM route_state WHERE route_key = ?", (route_key,)).fetchone()
+        if not row:
+            return None
+        return {"lastGross": row["last_gross"], "lastNet": row["last_net"], "consec": int(row["consec"]),
+                "lastSeen": _parse_iso(row["last_seen"])}
+
+    def set_route_state(self, route_key: str, gross: float | None, net: float | None, consec: int,
+                        now: datetime | None = None) -> None:
+        self.conn.execute(
+            "INSERT INTO route_state (route_key, last_gross, last_net, consec, last_seen) VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(route_key) DO UPDATE SET last_gross = excluded.last_gross, last_net = excluded.last_net, "
+            "consec = excluded.consec, last_seen = excluded.last_seen",
+            (route_key, gross, net, int(consec), (now or _utcnow()).isoformat()),
+        )
 
     def close(self) -> None:
         self.conn.close()
@@ -222,11 +326,16 @@ class PaperTrader:
 
         size_usd = float(signal["sizeUsd"])
         margin_usd = round(size_usd / res.leverage_used, 2)
+        mmr = float(signal.get("maintMarginRate") or CONSERVATIVE_MAINT_MARGIN_RATE)
+        mult = float(signal.get("multiplier") or 1.0)
+        share_qty = float(res.spot_fill["qty"])
+        raw_qty = float(signal.get("rawQty") or (share_qty / mult))
         mh = evaluate_short_margin(
             entry_hl_px=float(res.hl_fill["fillPx"]),
             cur_hl_px=float(res.hl_fill["fillPx"]),
             notional_usd=size_usd,
             margin_usd=margin_usd,
+            maint_margin_rate=mmr,
         )
 
         cur = self.conn.execute(
@@ -237,8 +346,10 @@ class PaperTrader:
                 entry_spot_px, entry_hl_px, entry_spread_pct, entry_gas_usd, entry_hl_fee_usd,
                 liq_price_est, funding_accrued_usd, last_spot_px, last_hl_px,
                 last_funding_apr, unrealized_pnl_usd, margin_status, dist_to_liq_pct,
-                opened_at, last_updated_at, status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?, ?, ?, ?, ?, 0.0, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN')
+                opened_at, last_updated_at, status,
+                raw_qty, multiplier, quote_source, max_leverage, maint_margin_rate, price_source
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?, ?, ?, ?, ?, 0.0, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN',
+                      ?, ?, ?, ?, ?, ?)
             """,
             (
                 signal["ticker"],
@@ -249,7 +360,7 @@ class PaperTrader:
                 int(signal.get("decimals", 18)),
                 signal["hlCoin"],
                 size_usd,
-                float(res.spot_fill["qty"]),
+                share_qty,
                 res.leverage_used,
                 res.volatility_tier,
                 margin_usd,
@@ -267,6 +378,12 @@ class PaperTrader:
                 mh.dist_to_liq_pct,
                 ts,
                 ts,
+                raw_qty,
+                mult,
+                signal.get("quoteSource") or signal.get("buySource"),
+                signal.get("maxLeverage"),
+                mmr,
+                "executable" if signal.get("executable") else "mid",
             ),
         )
         pos_id = cur.lastrowid
@@ -279,7 +396,13 @@ class PaperTrader:
             ticker=signal["ticker"],
         )
         self.conn.commit()
-        return {"opened": True, "positionId": pos_id, "leverage": res.leverage_used, "liqPriceEst": mh.liq_price_est}
+        return {"opened": True, "positionId": pos_id, "leverage": res.leverage_used, "liqPriceEst": mh.liq_price_est,
+                "maintMarginRate": mmr, "multiplier": mult}
+
+    # ------------------------------------------------------------------ MTM
+    def _close_row(self, pid: int, fields: dict[str, Any]) -> None:
+        cols = ", ".join(f"{k}=?" for k in fields)
+        self.conn.execute(f"UPDATE positions SET {cols} WHERE id=?", (*fields.values(), pid))
 
     def update_open_positions(
         self,
@@ -288,168 +411,307 @@ class PaperTrader:
         now: datetime | None = None,
         exit_dex_fee_pct: float = 0.05,
         hl_exit_fee_pct: float = 0.09,
+        exec_quotes: dict[int, dict[str, Any] | None] | None = None,
+        market_history: Any = None,
+        risk_caps: Callable[[dict[str, Any]], tuple[float | None, str | None]] | None = None,
+        trim_cooldown_hours: float = 4.0,
+        converge_noise_pct: float = 0.10,
     ) -> list[dict[str, Any]]:
         """
-        Mark-to-market every open position, accrue hourly HL funding, run the
-        Stage 4 Margin Guard, and close positions hitting exit rules.
+        Mark-to-market every open position, accrue HL funding, run the Stage 4
+        Margin Guard and the session/earnings leverage caps, and close positions
+        hitting exit rules.
+
+        Pricing
+          exec_quotes={position_id: quote_position_exit(...) or None} (scanner
+          default): the spot leg is valued at the executable SELL quote for the
+          raw tokens held and the short at the HL ask VWAP for the cover, so PnL,
+          TAKE_PROFIT and CONVERGED are all on prices that could be traded.
+          exec_quotes=None (legacy): DexScreener-style mids in `spot_prices`
+          plus the HL mark, with flat exit fees.
+
+        Stale data
+          If either leg has no fresh price this run, the position is marked
+          STALE: no exits, trims or funding accrual, and last_updated_at is not
+          moved. Liquidation is still checked when the HL mark is known.
+          With `market_history`, every update checks the HL candle HIGH since
+          the last update against the liquidation price (catches spikes that
+          reverted between runs) and accrues the funding actually paid
+          (fundingHistory) instead of rate x hours.
+
+        `risk_caps(position) -> (max_leverage | None, reason)` lowers effective
+        leverage (notional / collateral) with reserve top-ups, else trims
+        (weekend/holiday) or closes (earnings de-risk).
         """
         ts_now = now or _utcnow()
+        now_ms = int(ts_now.timestamp() * 1000)
         actions: list[dict[str, Any]] = []
         reserve = self.get_reserve_usd()
+        exec_mode = exec_quotes is not None
 
         for pos in self.list_open_positions():
             pid = pos["id"]
             ticker = pos["ticker"]
             hl_key = pos["hl_coin"]
             hl_info = hl_data.get(hl_key) or hl_data.get(ticker)
-            cur_hl_px = float(hl_info["markPx"]) if hl_info else float(pos["last_hl_px"])
-            funding_apr = float(hl_info["fundingAprPct"]) if hl_info else float(pos["last_funding_apr"])
-            funding_hr = float(hl_info["fundingHr"]) if hl_info else (funding_apr / 100.0 / (24.0 * 365.0))
-            cur_spot_px = float(spot_prices.get(pos["address"].lower()) or pos["last_spot_px"])
-            # Exit decisions use the trailing 24h median when available (noise-robust)
+            mark_px = float(hl_info["markPx"]) if hl_info and float(hl_info.get("markPx") or 0) > 0 else None
+            mmr = float(pos.get("maint_margin_rate") or CONSERVATIVE_MAINT_MARGIN_RATE)
+            mult = float(pos.get("multiplier") or 1.0)
+
+            eq = exec_quotes.get(pid) if exec_mode else None
+            if exec_mode:
+                spot_ok = bool(eq and float(eq.get("spotSellUsd") or 0) > 0)
+                hl_ok = mark_px is not None and bool(eq and float(eq.get("hlCoverPx") or 0) > 0)
+            else:
+                spot_ok = float(spot_prices.get(pos["address"].lower()) or 0) > 0
+                hl_ok = mark_px is not None
+            fresh = spot_ok and hl_ok
+
+            funding_apr = float(hl_info["fundingAprPct"]) if hl_info and hl_info.get("fundingAprPct") is not None \
+                else float(pos["last_funding_apr"])
+            # Exit decisions use the conservative (lower) of the 24h median and 24h trimmed mean
             exit_funding_apr = funding_apr
             if hl_info and hl_info.get("fundingApr24hMedianPct") is not None:
                 exit_funding_apr = float(hl_info["fundingApr24hMedianPct"])
-            # Per-market HL taker fee (growth-mode aware) when the scan supplied it
+                if hl_info.get("fundingApr24hTrimmedMeanPct") is not None:
+                    exit_funding_apr = min(exit_funding_apr, float(hl_info["fundingApr24hTrimmedMeanPct"]))
             pos_hl_exit_fee_pct = hl_exit_fee_pct
             if hl_info and hl_info.get("hlTakerBps") is not None:
                 pos_hl_exit_fee_pct = float(hl_info["hlTakerBps"]) / 100.0
 
             last_dt = _parse_iso(pos["last_updated_at"])
             opened_dt = _parse_iso(pos["opened_at"])
+            start_ms = int(last_dt.timestamp() * 1000)
             elapsed_hr = max(0.0, (ts_now - last_dt).total_seconds() / 3600.0)
             hours_held = max(0.0, (ts_now - opened_dt).total_seconds() / 3600.0)
 
-            # Funding paid to shorts when funding_hr > 0
-            cur_notional = cur_hl_px * float(pos["qty"])
-            funding_delta = cur_notional * funding_hr * elapsed_hr
-            new_funding = float(pos["funding_accrued_usd"]) + funding_delta
-
-            # Stage 4 Margin Guard
             buffer_usd = float(pos["buffer_usd"])
             size_usd = float(pos["size_usd"])
             qty = float(pos["qty"])
+            raw_qty = float(pos.get("raw_qty") or (qty / mult))
+            qty_at_quote = qty
             margin_usd = float(pos["margin_usd"])
+            entry_gas = float(pos["entry_gas_usd"])
+            entry_hl_fee = float(pos["entry_hl_fee_usd"])
+            realized_partial = float(pos.get("realized_partial_usd") or 0.0)
+            new_funding = float(pos["funding_accrued_usd"])
+            funding_source = None
 
-            mh = evaluate_short_margin(
-                entry_hl_px=float(pos["entry_hl_px"]),
-                cur_hl_px=cur_hl_px,
-                notional_usd=size_usd,
-                margin_usd=margin_usd,
-                buffer_usd=buffer_usd,
-                funding_accrued_usd=new_funding,
-                reserve_available_usd=reserve,
-            )
+            # ---- funding (fresh data only)
+            if fresh:
+                ref_px = float(hl_info.get("oraclePx") or 0) or mark_px
+                rates = market_history.funding_rates(hl_key, start_ms, now_ms) if market_history is not None else None
+                if rates is not None:
+                    new_funding += qty * ref_px * sum(rates)
+                    funding_source = "fundingHistory"
+                else:
+                    hr = None
+                    if hl_info.get("fundingApr24hMedianPct") is not None:
+                        hr = float(hl_info["fundingApr24hMedianPct"]) / 100.0 / (24.0 * 365.0)
+                    elif hl_info.get("fundingHr") is not None:
+                        hr = float(hl_info["fundingHr"])
+                    else:
+                        hr = funding_apr / 100.0 / (24.0 * 365.0)
+                    new_funding += qty * mark_px * hr * elapsed_hr
+                    funding_source = "rate_x_hours"
 
-            if mh.action == "LIQUIDATE":
-                spot_pnl = (cur_spot_px - float(pos["entry_spot_px"])) * qty
-                perp_pnl = -(margin_usd + buffer_usd + new_funding)
-                realized = spot_pnl + perp_pnl - float(pos["entry_gas_usd"]) - float(pos["entry_hl_fee_usd"])
-                self.conn.execute(
-                    """
-                    UPDATE positions SET
-                      last_spot_px=?, last_hl_px=?, last_funding_apr=?, funding_accrued_usd=?,
-                      liq_price_est=?, margin_status='LIQUIDATED', dist_to_liq_pct=?,
-                      last_updated_at=?, closed_at=?, exit_spot_px=?, exit_hl_px=?,
-                      realized_pnl_usd=?, exit_reason='SHORT_LIQUIDATED', status='LIQUIDATED'
-                    WHERE id=?
-                    """,
-                    (
-                        cur_spot_px, cur_hl_px, funding_apr, round(new_funding, 4),
-                        mh.liq_price_est, mh.dist_to_liq_pct,
-                        ts_now.isoformat(), ts_now.isoformat(), cur_spot_px, mh.liq_price_est,
-                        round(realized, 2), pid,
-                    ),
+            # ---- liquidation: candle high since the last update, then the current mark
+            liq_prev = float(pos["liq_price_est"] or 0.0)
+            max_hi = market_history.max_high(hl_key, start_ms, now_ms) if (market_history is not None and elapsed_hr > 0) else None
+            candle_liq = bool(max_hi is not None and liq_prev > 0 and max_hi >= liq_prev)
+            mh = None
+            if mark_px is not None:
+                mh = evaluate_short_margin(
+                    entry_hl_px=float(pos["entry_hl_px"]), cur_hl_px=mark_px, notional_usd=size_usd,
+                    margin_usd=margin_usd, buffer_usd=buffer_usd, funding_accrued_usd=new_funding,
+                    reserve_available_usd=reserve, maint_margin_rate=mmr,
                 )
-                self._log_event("LIQUIDATION", f"Short liquidated at est ${mh.liq_price_est:.2f}; net PnL ${realized:+.2f}", pid, ticker)
+            if candle_liq or (mh is not None and mh.action == "LIQUIDATE"):
+                liq_px = liq_prev if candle_liq else mh.liq_price_est
+                if eq and spot_ok:
+                    spot_exit_px = float(eq["spotSellPx"])
+                    spot_pnl = float(eq["spotSellUsd"]) - size_usd - float(eq.get("spotGasUsd") or 0.0)
+                else:
+                    spot_exit_px = float(spot_prices.get(pos["address"].lower()) or pos["last_spot_px"])
+                    spot_pnl = (spot_exit_px - float(pos["entry_spot_px"])) * qty
+                perp_pnl = -(margin_usd + buffer_usd + new_funding)
+                realized = spot_pnl + perp_pnl - entry_gas - entry_hl_fee + realized_partial
+                self._close_row(pid, {
+                    "last_spot_px": spot_exit_px, "last_hl_px": mark_px or float(pos["last_hl_px"]),
+                    "last_funding_apr": funding_apr, "funding_accrued_usd": round(new_funding, 4),
+                    "margin_status": "LIQUIDATED", "dist_to_liq_pct": 0.0 if candle_liq else mh.dist_to_liq_pct,
+                    "last_updated_at": ts_now.isoformat(), "closed_at": ts_now.isoformat(),
+                    "exit_spot_px": spot_exit_px, "exit_hl_px": liq_px, "realized_pnl_usd": round(realized, 2),
+                    "exit_reason": "SHORT_LIQUIDATED_INTRA_GAP" if candle_liq else "SHORT_LIQUIDATED",
+                    "status": "LIQUIDATED", "data_status": "OK" if fresh else "STALE",
+                })
+                note = f" (candle high ${max_hi:.2f} since last check)" if candle_liq else ""
+                self._log_event("LIQUIDATION", f"Short liquidated at est ${liq_px:.2f}{note}; net PnL ${realized:+.2f}", pid, ticker)
                 actions.append({"positionId": pid, "ticker": ticker, "action": "LIQUIDATED", "pnlUsd": round(realized, 2)})
                 continue
 
+            # ---- stale: freeze exits, trims and funding; keep last_updated_at
+            if not fresh:
+                missing = ("spot" if not spot_ok else "") + ("+" if not spot_ok and not hl_ok else "") + ("hl" if not hl_ok else "")
+                if pos.get("data_status") != "STALE":
+                    self._close_row(pid, {"data_status": "STALE", "stale_since": ts_now.isoformat()})
+                    self._log_event("STALE", f"No fresh {missing} price; exits and funding frozen until data returns", pid, ticker)
+                actions.append({"positionId": pid, "ticker": ticker, "action": "STALE", "missing": missing})
+                continue
+            if pos.get("data_status") == "STALE":
+                self._log_event("RESUME", f"Data back after gap since {pos.get('stale_since')}; funding from {funding_source}", pid, ticker)
+
+            # ---- slice helper (AUTO_TRIM / de-lever trims): books the slice's realized PnL
+            def _book_slice(f: float) -> float:
+                nonlocal qty, raw_qty, size_usd, entry_gas, entry_hl_fee, realized_partial
+                if eq:
+                    q_scale = qty / qty_at_quote if qty_at_quote > 0 else 1.0
+                    cover = float(eq["hlCoverPx"])
+                    spot_slice = f * (float(eq["spotSellUsd"]) * q_scale - size_usd)
+                    perp_slice = (float(pos["entry_hl_px"]) - cover) * qty * f
+                    exit_costs = qty * f * cover * pos_hl_exit_fee_pct / 100.0 + float(eq.get("spotGasUsd") or 0.0)
+                else:
+                    cur_spot = float(spot_prices.get(pos["address"].lower()))
+                    spot_slice = (cur_spot - float(pos["entry_spot_px"])) * qty * f
+                    perp_slice = (float(pos["entry_hl_px"]) - mark_px) * qty * f
+                    exit_costs = size_usd * f * (exit_dex_fee_pct + pos_hl_exit_fee_pct) / 100.0 + entry_gas
+                slice_pnl = spot_slice + perp_slice - exit_costs - f * (entry_gas + entry_hl_fee)
+                qty *= (1.0 - f)
+                raw_qty *= (1.0 - f)
+                size_usd *= (1.0 - f)
+                entry_gas *= (1.0 - f)
+                entry_hl_fee *= (1.0 - f)
+                realized_partial += slice_pnl
+                return slice_pnl
+
+            def _remargin() -> Any:
+                return evaluate_short_margin(
+                    entry_hl_px=float(pos["entry_hl_px"]), cur_hl_px=mark_px, notional_usd=size_usd,
+                    margin_usd=margin_usd, buffer_usd=buffer_usd, funding_accrued_usd=new_funding,
+                    reserve_available_usd=reserve, maint_margin_rate=mmr,
+                )
+
+            last_trim_at = pos.get("last_trim_at")
             if mh.action == "TOP_UP" and mh.top_up_usd > 0:
                 buffer_usd += mh.top_up_usd
                 reserve -= mh.top_up_usd
                 self.set_reserve_usd(reserve)
                 self._log_event("AUTO_REBALANCE", f"Topped up ${mh.top_up_usd:.2f} from reserve (new reserve ${reserve:.2f})", pid, ticker)
                 actions.append({"positionId": pid, "ticker": ticker, "action": "TOP_UP", "usd": mh.top_up_usd})
-                mh = evaluate_short_margin(
-                    entry_hl_px=float(pos["entry_hl_px"]), cur_hl_px=cur_hl_px,
-                    notional_usd=size_usd, margin_usd=margin_usd, buffer_usd=buffer_usd,
-                    funding_accrued_usd=new_funding, reserve_available_usd=reserve,
-                )
+                mh = _remargin()
             elif mh.action == "AUTO_TRIM":
-                trim_f = mh.trim_fraction
-                qty *= (1.0 - trim_f)
-                size_usd *= (1.0 - trim_f)
-                margin_usd *= (1.0 - trim_f)
-                buffer_usd *= (1.0 - trim_f)
-                self._log_event("AUTO_TRIM", f"Insufficient reserve; auto-trimmed {trim_f*100:.0f}% of both legs to de-risk", pid, ticker)
-                actions.append({"positionId": pid, "ticker": ticker, "action": "AUTO_TRIM", "fraction": trim_f})
-                mh = evaluate_short_margin(
-                    entry_hl_px=float(pos["entry_hl_px"]), cur_hl_px=cur_hl_px,
-                    notional_usd=size_usd, margin_usd=margin_usd, buffer_usd=buffer_usd,
-                    funding_accrued_usd=new_funding, reserve_available_usd=reserve,
-                )
+                in_cooldown = bool(last_trim_at and (ts_now - _parse_iso(last_trim_at)).total_seconds()
+                                   < trim_cooldown_hours * 3600.0)
+                if in_cooldown:
+                    self._log_event("AUTO_TRIM_COOLDOWN", f"Still CRITICAL (liq {mh.dist_to_liq_pct:.1f}% away); "
+                                    f"last trim {last_trim_at[:16]}, cooldown {trim_cooldown_hours:g}h", pid, ticker)
+                else:
+                    trim_f = mh.trim_fraction
+                    before = mh.liq_price_est
+                    slice_pnl = _book_slice(trim_f)
+                    last_trim_at = ts_now.isoformat()
+                    mh = _remargin()
+                    self._log_event("AUTO_TRIM", f"Insufficient reserve; trimmed {trim_f*100:.0f}% of both legs, full collateral "
+                                    f"kept on the rest (liq ${before:.2f} -> ${mh.liq_price_est:.2f}); slice PnL ${slice_pnl:+.2f}",
+                                    pid, ticker)
+                    actions.append({"positionId": pid, "ticker": ticker, "action": "AUTO_TRIM", "fraction": trim_f,
+                                    "slicePnlUsd": round(slice_pnl, 2)})
             elif mh.action == "WARN":
                 self._log_event("MARGIN_WARN", f"Short liq distance {mh.dist_to_liq_pct:.1f}% (est liq ${mh.liq_price_est:.2f})", pid, ticker)
 
-            # Mark-to-market combined Spot + Short PnL
-            spot_pnl = (cur_spot_px - float(pos["entry_spot_px"])) * qty
-            perp_pnl = (float(pos["entry_hl_px"]) - cur_hl_px) * qty
-            entry_costs = float(pos["entry_gas_usd"]) + float(pos["entry_hl_fee_usd"])
-            est_exit_costs = (size_usd * (exit_dex_fee_pct + pos_hl_exit_fee_pct) / 100.0) + float(pos["entry_gas_usd"])
+            # ---- session / earnings leverage caps
+            force_close_reason = None
+            delever_reason = pos.get("delever_reason")
+            cap, cap_reason = risk_caps(pos) if risk_caps else (None, None)
+            collateral = margin_usd + buffer_usd
+            if cap is not None and collateral > 0 and size_usd / collateral > cap + 1e-9:
+                need = size_usd / cap - collateral
+                if reserve >= need:
+                    buffer_usd += need
+                    reserve -= need
+                    self.set_reserve_usd(reserve)
+                    self._log_event("DELEVER", f"{cap_reason}: added ${need:.2f} collateral from reserve -> "
+                                    f"{size_usd / (margin_usd + buffer_usd):.2f}x (cap {cap:g}x)", pid, ticker)
+                    actions.append({"positionId": pid, "ticker": ticker, "action": "DELEVER_TOPUP", "usd": round(need, 2),
+                                    "reason": cap_reason})
+                elif cap_reason == "EARNINGS_DERISK":
+                    force_close_reason = f"EARNINGS_DERISK (reserve ${reserve:.2f} < ${need:.2f} needed for {cap:g}x)"
+                else:
+                    buffer_usd += reserve
+                    used = reserve
+                    reserve = 0.0
+                    self.set_reserve_usd(reserve)
+                    f = max(0.0, min(1.0, 1.0 - (margin_usd + buffer_usd) * cap / size_usd))
+                    slice_pnl = _book_slice(f) if f > 0 else 0.0
+                    self._log_event("DELEVER", f"{cap_reason}: used ${used:.2f} reserve and trimmed {f*100:.1f}% "
+                                    f"to reach {cap:g}x; slice PnL ${slice_pnl:+.2f}", pid, ticker)
+                    actions.append({"positionId": pid, "ticker": ticker, "action": "DELEVER_TRIM", "fraction": round(f, 4),
+                                    "reason": cap_reason})
+                delever_reason = cap_reason
+                mh = _remargin()
+
+            # ---- mark-to-market on executable (or legacy mid) prices
+            if eq:
+                q_scale = qty / qty_at_quote if qty_at_quote > 0 else 1.0
+                cover = float(eq["hlCoverPx"])
+                cur_spot_px = float(eq["spotSellPx"])
+                cur_hl_px = cover
+                spot_pnl = float(eq["spotSellUsd"]) * q_scale - size_usd
+                perp_pnl = (float(pos["entry_hl_px"]) - cover) * qty
+                est_exit_costs = qty * cover * pos_hl_exit_fee_pct / 100.0 + float(eq.get("spotGasUsd") or 0.0)
+                price_source = "executable"
+            else:
+                cur_spot_px = float(spot_prices.get(pos["address"].lower()))
+                cur_hl_px = mark_px
+                spot_pnl = (cur_spot_px - float(pos["entry_spot_px"])) * qty
+                perp_pnl = (float(pos["entry_hl_px"]) - cur_hl_px) * qty
+                est_exit_costs = (size_usd * (exit_dex_fee_pct + pos_hl_exit_fee_pct) / 100.0) + entry_gas
+                price_source = "mid"
+            entry_costs = entry_gas + entry_hl_fee
             net_pnl = spot_pnl + perp_pnl + new_funding - entry_costs - est_exit_costs
             net_pnl_pct = (net_pnl / size_usd * 100.0) if size_usd > 0 else 0.0
 
-            should_exit, exit_reason = evaluate_exit_signal(
-                entry_spot_px=float(pos["entry_spot_px"]),
-                entry_hl_px=float(pos["entry_hl_px"]),
-                cur_spot_px=cur_spot_px,
-                cur_hl_px=cur_hl_px,
-                funding_apr_pct=exit_funding_apr,
-                hours_held=hours_held,
-                est_roundtrip_pnl_pct=net_pnl_pct,
-            )
-
-            if should_exit:
-                self.conn.execute(
-                    """
-                    UPDATE positions SET
-                      size_usd=?, qty=?, margin_usd=?, buffer_usd=?,
-                      last_spot_px=?, last_hl_px=?, last_funding_apr=?, funding_accrued_usd=?,
-                      liq_price_est=?, margin_status=?, dist_to_liq_pct=?,
-                      unrealized_pnl_usd=0.0, last_updated_at=?, closed_at=?,
-                      exit_spot_px=?, exit_hl_px=?, realized_pnl_usd=?,
-                      exit_reason=?, status='CLOSED'
-                    WHERE id=?
-                    """,
-                    (
-                        round(size_usd, 2), round(qty, 8), round(margin_usd, 2), round(buffer_usd, 2),
-                        cur_spot_px, cur_hl_px, funding_apr, round(new_funding, 4),
-                        mh.liq_price_est, mh.status, mh.dist_to_liq_pct,
-                        ts_now.isoformat(), ts_now.isoformat(),
-                        cur_spot_px, cur_hl_px, round(net_pnl, 2),
-                        exit_reason, pid,
-                    ),
-                )
-                self._log_event("CLOSE", f"{exit_reason} | realized PnL ${net_pnl:+.2f} ({net_pnl_pct:+.2f}%)", pid, ticker)
-                actions.append({"positionId": pid, "ticker": ticker, "action": "CLOSED", "reason": exit_reason, "pnlUsd": round(net_pnl, 2)})
+            if force_close_reason:
+                should_exit, exit_reason = True, force_close_reason
             else:
-                self.conn.execute(
-                    """
-                    UPDATE positions SET
-                      size_usd=?, qty=?, margin_usd=?, buffer_usd=?,
-                      last_spot_px=?, last_hl_px=?, last_funding_apr=?, funding_accrued_usd=?,
-                      liq_price_est=?, margin_status=?, dist_to_liq_pct=?,
-                      unrealized_pnl_usd=?, last_updated_at=?
-                    WHERE id=?
-                    """,
-                    (
-                        round(size_usd, 2), round(qty, 8), round(margin_usd, 2), round(buffer_usd, 2),
-                        cur_spot_px, cur_hl_px, funding_apr, round(new_funding, 4),
-                        mh.liq_price_est, mh.status, mh.dist_to_liq_pct,
-                        round(net_pnl, 2), ts_now.isoformat(), pid,
-                    ),
+                should_exit, exit_reason = evaluate_exit_signal(
+                    entry_spot_px=float(pos["entry_spot_px"]),
+                    entry_hl_px=float(pos["entry_hl_px"]),
+                    cur_spot_px=cur_spot_px,
+                    cur_hl_px=cur_hl_px,
+                    funding_apr_pct=exit_funding_apr,
+                    hours_held=hours_held,
+                    est_roundtrip_pnl_pct=net_pnl_pct,
+                    converge_noise_pct=converge_noise_pct,
                 )
+
+            common = {
+                "size_usd": round(size_usd, 2), "qty": round(qty, 8), "raw_qty": round(raw_qty, 10),
+                "margin_usd": round(margin_usd, 2), "buffer_usd": round(buffer_usd, 2),
+                "entry_gas_usd": round(entry_gas, 6), "entry_hl_fee_usd": round(entry_hl_fee, 6),
+                "realized_partial_usd": round(realized_partial, 4), "last_trim_at": last_trim_at,
+                "last_spot_px": cur_spot_px, "last_hl_px": mark_px, "last_funding_apr": funding_apr,
+                "funding_accrued_usd": round(new_funding, 4), "liq_price_est": mh.liq_price_est,
+                "margin_status": mh.status, "dist_to_liq_pct": mh.dist_to_liq_pct,
+                "last_updated_at": ts_now.isoformat(), "data_status": "OK", "stale_since": None,
+                "price_source": price_source, "delever_reason": delever_reason,
+            }
+            if should_exit:
+                realized = net_pnl + realized_partial
+                reserve += buffer_usd  # reserve top-ups come back when the position closes
+                self.set_reserve_usd(reserve)
+                self._close_row(pid, {
+                    **common, "unrealized_pnl_usd": 0.0, "closed_at": ts_now.isoformat(),
+                    "exit_spot_px": cur_spot_px, "exit_hl_px": cur_hl_px, "realized_pnl_usd": round(realized, 2),
+                    "exit_reason": exit_reason, "status": "CLOSED",
+                })
+                ret = f"; ${buffer_usd:.2f} buffer back to reserve" if buffer_usd > 0 else ""
+                self._log_event("CLOSE", f"{exit_reason} | realized PnL ${realized:+.2f} ({net_pnl_pct:+.2f}%, {price_source}){ret}",
+                                pid, ticker)
+                actions.append({"positionId": pid, "ticker": ticker, "action": "CLOSED", "reason": exit_reason,
+                                "pnlUsd": round(realized, 2)})
+            else:
+                self._close_row(pid, {**common, "unrealized_pnl_usd": round(net_pnl, 2)})
 
         self.conn.commit()
         return actions
@@ -494,6 +756,8 @@ class PaperTrader:
             "totalRealizedPnlUsd": round(float(stats["total_realized"] or 0.0), 2),
             "totalUnrealizedPnlUsd": round(sum(float(p["unrealized_pnl_usd"]) for p in open_pos), 2),
             "totalFundingAccruedUsd": round(float(stats["total_funding"] or 0.0), 2),
+            "realizedPartialOpenUsd": round(sum(float(p.get("realized_partial_usd") or 0.0) for p in open_pos), 2),
+            "stalePositions": sum(1 for p in open_pos if p.get("data_status") == "STALE"),
             "recentEvents": recent_events,
         }
 

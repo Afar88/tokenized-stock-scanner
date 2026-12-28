@@ -180,12 +180,20 @@ def evaluate_exit_signal(
     funding_flip_apr: float = -25.0,
     max_hold_hours: float = 168.0,
     est_roundtrip_pnl_pct: float | None = None,
+    converge_noise_pct: float = 0.10,
 ) -> tuple[bool, str | None]:
     """
     Decide whether an open Spot + HL Short position should exit.
 
-    `funding_apr_pct` should be a short trailing median (callers pass the last
-    24h median of hourly funding) so one noisy hourly print cannot force an exit.
+    `funding_apr_pct` should be a short trailing statistic (callers pass the
+    lower of the last-24h median and trimmed mean of hourly funding) so one
+    noisy hourly print cannot force an exit.
+
+    Prices should be EXECUTABLE (spot sell quote per share, HL ask VWAP for the
+    cover). CONVERGED then needs both the executable basis <= `converge_basis_pct`
+    and an executable round-trip PnL of at least `converge_noise_pct` (noise
+    buffer), so mid-vs-mark noise alone cannot close a position at a loss.
+    Without `est_roundtrip_pnl_pct` (legacy callers) only the basis is checked.
     """
     if cur_spot_px <= 0 or cur_hl_px <= 0:
         return False, None
@@ -200,9 +208,11 @@ def evaluate_exit_signal(
     if est_roundtrip_pnl_pct is not None and est_roundtrip_pnl_pct >= take_profit_net_pct:
         return True, f"TAKE_PROFIT ({est_roundtrip_pnl_pct:+.2f}%)"
 
-    # 3) Basis converged (perp no longer trades at a premium over spot)
+    # 3) Basis converged (perp no longer trades at a premium over spot) AND the
+    #    executable round trip clears the noise buffer
     if cur_basis_pct <= converge_basis_pct and hours_held >= 0.25:
-        return True, f"CONVERGED (basis {cur_basis_pct:+.3f}%)"
+        if est_roundtrip_pnl_pct is None or est_roundtrip_pnl_pct >= converge_noise_pct:
+            return True, f"CONVERGED (basis {cur_basis_pct:+.3f}%)"
 
     # 4) Max holding window reached
     if hours_held >= max_hold_hours:
