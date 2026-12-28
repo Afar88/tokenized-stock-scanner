@@ -68,12 +68,28 @@ python3 scanner.py --json --out snapshot.json
 | `--quote-workers` | `8` | Concurrent quote threads (per-host throttling and backoff still apply) |
 | `--sanity-band-pct` | `5` | Pre-filter: drop a route when its cheapest healthy pool's DexScreener price is more than this `%` from the HL mark |
 | `--hold-days` | `3` | Stage 2: target holding horizon (days) for funding-carry Total Edge scoring |
-| `--funding-lookback-days` | `7` | Trailing window (days) of hourly HL `fundingHistory` used for the **median** funding projection |
-| `--min-funding-apr` | `0.0` | Entry gate: only enter when the trailing-median funding APR `%` is **strictly greater** than this |
+| `--funding-lookback-days` | `7` | Trailing window (days) of hourly HL `fundingHistory` for the funding projection (the **lower** of the median and the 10% trimmed mean) |
+| `--min-funding-apr` | `0.0` | Entry gate: only enter when the projected funding APR `%` is **strictly greater** than this |
 | `--hl-taker-bps` | auto | Force one HL taker fee (bps) on every xyz market. Default: per market from the HL API (`9` standard, `0.9` growth mode) |
 | `--paper` | off | Stages 1–4: run full paper-trading cycle (implies `--verify-quotes`, dry-run only) |
 | `--paper-report` | off | Print SQLite paper-trading portfolio, margin health, and closed trade stats |
-| `--leverage` | `1.0` | Target HL short leverage (`1.0–5.0`, clamped by per-ticker volatility tier) |
+| `--leverage` | `1.0` | Target HL short leverage (`1.0–5.0`), clamped by the tier caps, the session cap and the discovery-bound gate. The paper workflow passes `3` |
+| `--leverage-caps` | `interim` | `interim`: volatile 1x / standard 2x / bluechip 3x. `tier`: the long-run caps 2x / 3x / 5x |
+| `--no-multipliers` | off | Skip reading share multipliers (1 raw token = 1 share). Not recommended |
+| `--no-earnings-rule` | off | Disable the earnings blackout and pre-report de-risk |
+| `--earnings-unknown` | `block` | When every earnings source fails for a stock: `block` entry or `allow` (flag only) |
+| `--earnings-pre-hours` / `--earnings-pre-hours-unconfirmed` / `--earnings-post-hours` | `48` / `72` / `24` | Entry blackout around a report |
+| `--earnings-derisk-hours` | `6` | Cut open positions to ≤1x (or close) this many hours before a report |
+| `--no-regime-rule` | off | Disable the weekend/holiday leverage cap and the internal-pricing entry block |
+| `--weekend-max-leverage` / `--weekend-max-leverage-bluechip` | `1.0` / `1.5` | Leverage cap in the weekend/holiday window (the second for 20x-max bluechips) |
+| `--no-vol-filter` | off | Disable the volatility/news filter and the consecutive-run confirmation |
+| `--confirm-runs` | `2` | Consecutive runs a route must signal before entry |
+| `--max-spread-jump` | `0.30` | Skip if the gross spread moved more than this many points since the last run |
+| `--max-mark-oracle-gap` | `0.5` | Skip if `abs(mark − oracle)` is above this `%` |
+| `--no-exdiv-rule` | off | Disable the ex-dividend / multiplier-change guard |
+| `--max-pool-share-pct` | `2` | Max open notional per token as `%` of its healthy-pool liquidity (`0` disables) |
+| `--converge-noise-pct` | `0.10` | `CONVERGED` exit needs an executable round-trip PnL of at least this `%` |
+| `--trim-cooldown-hours` | `4` | Minimum hours between two `AUTO_TRIM`s of one position |
 | `--reserve-usd` | `5000` | Initial idle USDC reserve for Stage 4 Margin Guard auto-top-up |
 | `--min-net` | `0.15` | Minimum verified net entry `%` required to open a paper position |
 | `--db` | `paper_trades.db` | SQLite paper-trading database path (gitignored) |
@@ -87,9 +103,10 @@ python3 scanner.py --json --out snapshot.json
 | Stage | Module | What It Does |
 | :--- | :--- | :--- |
 | **Stage 1** | [`quotes.py`](./quotes.py) | Fetches **real executable DEX quotes** through a per-chain fallback chain (Jupiter Lite → Raydium → LI.FI on Solana; KyberSwap → Velora → LI.FI on Ethereum/Base/BSC, exact on-chain decimals from `tokens.json`) and walks **Hyperliquid `l2Book`** bids/asks for true VWAP fill prices. |
-| **Stage 2** | [`signals.py`](./signals.py) + [`hl_info.py`](./hl_info.py) | Computes `Total Edge = Entry Net + Expected Funding − Exit Costs` with funding projected from a **trailing 7-day median** of hourly HL funding, gates entry on median APR `> --min-funding-apr`, classifies US open vs after-hours/weekend regimes, flags negative-funding traps (e.g. `SOXL`), and enforces volatility-tier leverage caps (`volatile ≤ 2x`, `standard ≤ 3x`, `bluechip ≤ 5x`). |
-| **Stage 3** | [`executor.py`](./executor.py) | Two-legged `PRECHECK → SPOT_LEG → CONFIRM → HL_SHORT_LEG → ACTIVE` state machine with automatic **spot rollback** if leg 2 fails, daily loss limits, max position caps, and an explicit live-trading gate (`LIVE_TRADING_ENABLED=1` + custom wallet adapter required). |
-| **Stage 4** | [`margin_guard.py`](./margin_guard.py) + [`paper_trader.py`](./paper_trader.py) | SQLite ledger tracking funding accrual, simulated isolated short liquidation price, `WARN` (`<25%`), `TOP_UP` from idle reserve (`<15%`), `AUTO_TRIM` fallback, liquidation handling, and auto-exit rules. |
+| **Stage 2** | [`signals.py`](./signals.py) + [`hl_info.py`](./hl_info.py) | Computes `Total Edge = Entry Net + Expected Funding − Exit Costs` with funding projected from the **lower of the trailing 7-day median and 10% trimmed mean** of hourly HL funding (mean and trimmed mean are reported too), gates entry on that APR `> --min-funding-apr`, classifies sessions with holidays and early closes, flags negative-funding traps (e.g. `SOXL`), and defines volatility-tier leverage caps (long-run `2x / 3x / 5x`; the paper flow uses the interim `1x / 2x / 3x`). |
+| **Rules** | [`risk_rules.py`](./risk_rules.py) + [`multipliers.py`](./multipliers.py) | Share multipliers per token, earnings blackout, weekend/holiday regime, volatility/news filter, ex-dividend guard (see **Risk rules** below). |
+| **Stage 3** | [`executor.py`](./executor.py) | Two-legged `PRECHECK → SPOT_LEG → CONFIRM → HL_SHORT_LEG → ACTIVE` state machine with automatic **spot rollback** if leg 2 fails, daily loss limits, max position caps, one open position per route, a pool-depth cap, session leverage caps, the discovery-bound liquidation gate, and an explicit live-trading gate (`LIVE_TRADING_ENABLED=1` + custom wallet adapter required). |
+| **Stage 4** | [`margin_guard.py`](./margin_guard.py) + [`paper_trader.py`](./paper_trader.py) | SQLite ledger tracking funding accrual (actual `fundingHistory` between runs), simulated isolated short liquidation price with the **per-asset maintenance margin** (`0.5 / maxLeverage`), candle-high liquidation checks between runs, `WARN` (`<25%`), `TOP_UP` from idle reserve (`<15%`), `AUTO_TRIM` fallback (keeps the collateral, books the slice, 4h cooldown), stale-data freeze, and auto-exit rules on **executable** exit prices. |
 
 ```bash
 # Quote every eligible Spot/HL route and rank by executable entry net
@@ -158,8 +175,54 @@ If every executable source fails for a token, the route is priced from the DexSc
 | DEX exit fee estimate | `0.05%` + gas | `signals.py` |
 
 - **Growth mode is auto-detected per asset.** `metaAndAssetCtxs` (and `meta`) with `{"dex": "xyz"}` return `growthMode: "enabled"` and `deployerFeeScale` for each asset. The fee is `4.5 bps × (1 + scale)` (`× 2·scale` above 1), then `× 0.1` in growth mode. On Dec 28, 2026, 24 of the 25 tracked xyz perps reported growth mode (`0.9 bps`); `xyz:MSTR` did not (`9 bps`). The same fee is used on entry (`scanner.py`/`quotes.py`) and exit (`signals.py`, `paper_trader.py`). Use `--hl-taker-bps 9` to price every market at the standard rate.
-- **Funding is projected from a median, not the latest print.** Hourly xyz funding is very noisy (seen from about `-1100%` to `+1050%` APR over three weeks, median about `+5.5%`). Expected carry uses the median of the last `--funding-lookback-days` of `fundingHistory` (`rate × 24 × 365`), fetched once per coin per run. The latest reading is kept as `fundingAprLatestPct` for display only. If history is unavailable the projection is `0` and the route is flagged `FUNDING_HISTORY_UNAVAILABLE` and skipped.
-- **Auto-exit on a funding flip** uses the **last 24h median** (`fundingApr24hMedianPct`, still `≤ -25%` APR), so one spike cannot force an exit. Funding *accrual* in the paper ledger still uses the live hourly rate.
+- **Funding is projected conservatively, not from the latest print.** Hourly xyz funding is very noisy (seen from about `-1100%` to `+1050%` APR over three weeks, median about `+5.5%`, which is just the interest-rate floor). The last `--funding-lookback-days` of `fundingHistory` give the median (`fundingAprMedianPct`), the plain mean (`fundingAprMeanPct`) and the 10% trimmed mean (`fundingAprTrimmedMeanPct`); the projection `fundingAprPct` is the **lower** of the median and the trimmed mean (`fundingProjectionBasis` says which). The latest reading is kept as `fundingAprLatestPct` for display only. If history is unavailable the projection is `0` and the route is flagged `FUNDING_HISTORY_UNAVAILABLE` and skipped.
+- **Auto-exit on a funding flip** uses the lower of the **last 24h median and 24h trimmed mean** (still `≤ -25%` APR), so one spike cannot force an exit.
+- **Funding accrual in the paper ledger** sums the hourly `fundingHistory` rates actually paid since the last update × position size × oracle price. Only if that call fails does it fall back to the 24h median × hours.
+
+### Share multipliers (per-share pricing)
+
+Every issuer keeps raw balances fixed and raises a **multiplier** (shares per raw token) when dividends are reinvested or the stock splits. Aggregators price raw tokens; the perp is per share. The scanner reads the multiplier for every token once per run and uses
+
+- `buyPx = raw quote price / multiplier` (per share), `qty = raw qty × multiplier` (the hedge size in shares),
+- the same conversion for the DexScreener sanity band and for exit quotes.
+
+| Issuer | How it is read (keyless) |
+| :--- | :--- |
+| xStocks (Solana) | Token-2022 `scaledUiAmountConfig` via `getMultipleAccounts` (`newMultiplier` once its effective timestamp has passed) |
+| bStocks (BSC) | `uiMultiplier()`; `pendingMultiplier()` read as (new multiplier, effective time) |
+| Coinbase (Base) | `uiMultiplier()` |
+| Ondo | Ondo `SyntheticSharesOracle.getSValue(token)`: Ethereum oracle `0x9bc39db6…` holds TSLAon/SPYon/QQQon, BSC oracle `0xf4fd8a1b…` holds MCDon |
+
+Ondo Ethereum tokens the oracle does not hold (on Dec 28, 2026: NVDAon, AAPLon, MSFTon, GOOGLon, METAon, PLTRon, MUon, INTCon, CRCLon, SLVon, MRVLon) cannot be read keyless (Ondo's REST API needs a key). They use a `multiplier` field in `tokens.json` if one is set (flagged `MULTIPLIER_FALLBACK`); none is set, so they are **unknown** and blocked with `MULTIPLIER_UNKNOWN`. A multiplier that **changed since the last run** blocks entry for that run (`MULTIPLIER_CHANGED`), and so does a pending change within the next 24h (`MULTIPLIER_CHANGE_PENDING`).
+
+Example (Dec 28, 2026): `MSFTx` 1.00726, `AVGOx` 1.00746, `AAPLx` 1.00380, `NVDAx` 1.00282, `KOx` 1.0265. Before this fix the scanner read these tokens as ~0.3–1% "expensive" vs the perp and under-hedged by `multiplier − 1`.
+
+### Exit pricing and the margin model
+
+- **Open positions are marked at executable prices**: the spot leg at an executable **sell** quote for the raw tokens held (the aggregator it was bought through first, then the fallbacks, so sell-side price impact is charged), the short at the HL `l2Book` **ask** VWAP for the cover. PnL, `TAKE_PROFIT` and `CONVERGED` all use these. `CONVERGED` also needs the executable round trip to be ≥ `--converge-noise-pct`, so mid-vs-mark noise cannot close a position at a loss.
+- **Stale data**: if either leg cannot be priced in a run, the position is `STALE`: no exits, trims or funding accrual, and `last_updated_at` is not moved. When data returns, funding is the `fundingHistory` actually paid over the gap, and liquidation is checked against the HL candle **high** since the last update (1m candles, 5m beyond 3 days), which also catches spikes that reverted between runs.
+- **Maintenance margin** = half the initial margin at the asset's max leverage (`meta`, `dex=xyz`): 2.5% for 20x names, 5% for 10x names, 5% if unknown. NVDA at 3x: liquidation +27.0% (the old fixed 2.5% said +30.1%).
+- **AUTO_TRIM** cuts the notional by 50% but keeps the full collateral on the rest (that is what moves the liquidation price), books the trimmed slice's PnL with exit costs, and does not trim again within `--trim-cooldown-hours`.
+- **Reserve**: collateral added from the reserve (top-ups, de-levering) goes back to the reserve when the position closes.
+
+## Risk rules
+
+Each rule is on by default and has a flag (see the table above). Every executable route is evaluated; `riskBlocks` lists all rules that block it and `skipReason` the first. The paper report shows how many routes each rule blocked.
+
+| Rule | Default | Source |
+| :--- | :--- | :--- |
+| **Earnings blackout** | No entries from 48h before a report (72h if unconfirmed) to 24h after; dates widened by ±1 day. From 6h before (exact time for confirmed dates, ±1 day for estimates) an open position is cut to ≤1x with reserve collateral, or **closed** if the reserve cannot fund it. ETFs (SPY, QQQ, GLD, SLV, SOXL) are exempt | Robinhood `api.robinhood.com/marketdata/earnings/?symbol=X` (primary) and CNBC quote events (fallback); the union of both, cached per run |
+| **Earnings fail-safe** | If **every** source fails for a stock, `EARNINGS_UNKNOWN` blocks entry for that ticker (`--earnings-unknown allow` turns it into a flag) | — |
+| **Weekend / holiday leverage** | Max 1x (1.5x for 20x-max bluechips) from Fri 15:00 ET to Sun 20:05 ET, on holidays, early-close days and from 15:00 ET the day before a holiday. New entries use the cap; open positions are de-levered (reserve first, then a trim) | Robinhood `api.robinhood.com/markets/XNYS/hours/YYYY-MM-DD/` |
+| **Internal pricing** | No new entries while trade.xyz prices internally: Fri 20:00 → Sun 20:05 ET, holidays (until 20:05 ET), after an early close, the evening before a holiday, and the daily 20:00–20:05 ET window | trade.xyz holiday/session docs + the hours above |
+| **Calendar fail-safe** | If the hours source fails, `CALENDAR_UNKNOWN` blocks new entries | — |
+| **Discovery bound** | Liquidation distance at entry must exceed the discovery bound + 5%: `(1 + 1/maxLev)^(resets+1) − 1` (NVDA/MU/INTC/CRCL/AAPL 1 reset, others 2) | docs.trade.xyz specification index |
+| **Volatility / news** | Skip if the perp's 1h range is above 1.25% / 3% / 5% (bluechip / standard / volatile) or its 15m range above 1%, `abs(mark − oracle)` > 0.5%, the stock is halted, or the gross spread moved > 0.30 points since the last run. A route must signal on **2 consecutive runs** (stored in the ledger's `route_state`) | HL `candleSnapshot` (1m), `metaAndAssetCtxs`, CNBC `is_halted` |
+| **Ex-dividend** | No entries on the ex-dividend date or the trading day before it, or near a multiplier change | CNBC `div_ex_date`, on-chain multipliers |
+| **Leverage caps (interim)** | volatile 1x, standard 2x, bluechip 3x | `risk_rules.INTERIM_LEVERAGE_CAPS` |
+| **One position per route / pool depth** | One open position per (ticker, token); open notional per token ≤ 2% of its healthy-pool liquidity | DexScreener pool liquidity |
+
+Design choices: unknown earnings and an unknown calendar **block** (fail safe); CNBC being down while Robinhood answers is fine (Robinhood alone decides), and a missing CNBC ex-dividend date only removes that check (the multiplier-change block still catches the actual change). Missing perp candles block entry (`VOL_DATA_UNAVAILABLE`). All sources are free, keyless and unofficial; they can change without notice.
 
 ### Real-World Catch from Live Quote Verification
 During US market hours on Dec 28, 2026, raw DexScreener mid-prices showed phantom positive spreads on `MUon` (`$731.62`), `NVDAon` (`$139.65`), and `GOOGLx` (`$288.16`). Stage 1 executable verification immediately caught that real buy quotes were **$746.29** (KyberSwap `MUon`), **$141.65** (KyberSwap `NVDAon`), and **$290.06** (Jupiter `GOOGLx`)—all *losses* vs Hyperliquid `l2Book` shorts—so the paper trader logged them and refused to open a single losing trade.
@@ -171,7 +234,7 @@ A GitHub Actions workflow, [`.github/workflows/paper-trade.yml`](./.github/workf
 **What runs, every 15 minutes** (`cron: */15 * * * *`, plus a manual button):
 
 1. Restore the SQLite ledger (`paper_trades.db`) and the JSONL audit log (`events.jsonl`) from the `paper-data` branch. On the very first run the branch does not exist, so a fresh ledger starts with the default $5,000 reserve.
-2. Run one cycle of [`ci/paper_run.py`](./ci/paper_run.py), which calls `scanner.py --paper --db … --event-log …` with the defaults (`--rank-by executable`, `--max-quotes 60`, `--min-net 0.15`, 1x leverage, $1,000 size). That single pass quotes every eligible route, marks open positions to market (funding accrual, Margin Guard top-up / trim, exits), then opens new paper positions that clear the gates.
+2. Run one cycle of [`ci/paper_run.py`](./ci/paper_run.py), which calls `scanner.py --paper --db … --event-log … --leverage 3` with the other defaults (`--rank-by executable`, `--max-quotes 60`, `--min-net 0.15`, $1,000 size). Leverage 3 is clamped by the interim tier caps (volatile 1x, standard 2x, bluechip 3x) and the session/earnings caps, so the margin logic is exercised. That single pass reads share multipliers, quotes every eligible route, marks open positions to market on executable exit quotes (funding accrual, Margin Guard top-up / trim, session and earnings de-levering, exits), runs the risk rules, then opens new paper positions that clear every gate.
 3. Write `reports/latest.md` (the last run in full: routes quoted, best executable entry net, top routes, open positions, PnL, recent ledger events) and append one row to `reports/YYYY-MM-DD.md` (UTC day: time, status, routes quoted, best executable net, entries opened, open positions, paper PnL).
 4. Save everything back to `paper-data`.
 
@@ -182,7 +245,7 @@ Runs never overlap (`concurrency: paper-trade`) and each is capped at 12 minutes
 **Permanent log:** every hour the reports are copied to [Afar88/tokenized-stock-paper-log](https://github.com/Afar88/tokenized-stock-paper-log) (see its `SUMMARY.md`), so the history is kept even though `paper-data` only holds the latest state.
 
 - `paper-data` is a **snapshot, not a history**: each run replaces the branch with one fresh commit, so the repo does not grow by a new database copy every 15 minutes. The per-run history is the daily report files.
-- To keep the database small, skipped signals (routes that did not qualify) are kept for 24 hours; opened trades, positions and ledger events are kept forever. Routine `REJECTED` lines in `events.jsonl` are capped at the latest 1,500. Raw scan snapshots are not stored.
+- To keep the database small, skipped signals (routes that did not qualify) are kept for 24 hours, except hedge rollbacks (`SKIP:HL_HEDGE_FAILED`), which are kept; opened trades, positions and ledger events are kept forever. The ledger schema is migrated in place when the code adds columns, so an older `paper_trades.db` keeps working. Routine `REJECTED` lines in `events.jsonl` are capped at the latest 1,500. Raw scan snapshots are not stored.
 - If someone else updates `paper-data` while a run is in flight, the run does not overwrite it: it keeps the newer data, adds its report row marked "ledger not saved (push conflict)", and retries the push.
 
 **Run it now:** Actions tab → **Paper trade** → **Run workflow** (branch `main`). Or with the CLI: `gh workflow run paper-trade.yml`.
@@ -194,7 +257,7 @@ Runs never overlap (`concurrency: paper-trade`) and each is capped at 12 minutes
 - GitHub runs schedules on a best-effort basis: runs can start late (often 5–30 minutes at busy times, especially near the top of the hour) or be skipped. Expect fewer than 96 runs a day.
 - GitHub disables scheduled workflows in a public repo after **60 days without repository activity**. GitHub does not say whether bot pushes to a non-default branch like `paper-data` count, so do not rely on them. Instead, once every 30 days a run calls the "enable workflow" API on itself (a no-op when it is already enabled, no commits made), which is the common way to keep a schedule alive. If GitHub still disables it, re-enable it from the Actions tab.
 - The quote APIs (KyberSwap, Jupiter Lite, Velora, LI.FI, DexScreener, Hyperliquid) are called from GitHub's shared runner IPs, which can be rate limited or blocked more often than a home connection. The fallback chain handles some of this; a run where nothing could be quoted shows up as `NO_DATA`.
-- During an outage, open positions keep their last known prices and funding rate until data comes back.
+- During an outage, open positions are marked `STALE`: exits, trims and funding accrual are frozen until data comes back; then funding is taken from `fundingHistory` for the gap and liquidation is checked against the candle highs of the gap.
 - Scheduled runs use GitHub Actions minutes; public repositories run on standard GitHub-hosted runners for free.
 
 ## Interactive Dashboard (`index.html`)

@@ -57,8 +57,32 @@ def clamp_leverage(ticker: str, requested_leverage: float) -> tuple[float, str, 
     return req, tier, False
 
 
-def get_market_regime(now_utc: datetime | None = None) -> dict[str, Any]:
-    """Classify current US regular equity hours (Mon–Fri 09:30–16:00 ET)."""
+def get_market_regime(now_utc: datetime | None = None, session: dict[str, Any] | None = None) -> dict[str, Any]:
+    """
+    Classify current US regular equity hours (Mon–Fri 09:30–16:00 ET).
+
+    With `session` (risk_rules.session_state(), built from Robinhood XNYS hours)
+    holidays and early closes are honoured and the trade.xyz session
+    (regular / extended_overnight / internal) is reported as `xyzSession`.
+    """
+    if session is not None and session.get("calendarOk"):
+        now_et = (now_utc or datetime.now(timezone.utc)).astimezone(ET)
+        is_open = session.get("session") == "regular"
+        if now_et.weekday() >= 5:
+            regime = "weekend"
+        elif session.get("isHoliday"):
+            regime = "holiday"
+        elif is_open:
+            regime = "us_market_open"
+        else:
+            regime = "after_hours"
+        return {
+            "regime": regime,
+            "isUsOpen": is_open,
+            "isWeekendOrAfterHours": not is_open,
+            "xyzSession": session.get("session"),
+            "etTime": now_et.strftime("%Y-%m-%d %H:%M %Z"),
+        }
     now = (now_utc or datetime.now(timezone.utc)).astimezone(ET)
     weekday = now.weekday()  # 0=Mon, 6=Sun
     mins = now.hour * 60 + now.minute
@@ -86,6 +110,7 @@ def score_verified_route(
     min_funding_apr: float = 0.0,
     negative_funding_cutoff_apr: float = -20.0,
     now_utc: datetime | None = None,
+    session: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     Compute Total Expected Edge Score combining:
@@ -114,7 +139,7 @@ def score_verified_route(
     total_edge_pct = entry_net + expected_funding_pct - est_exit_cost_pct
     total_edge_usd = float(route["sizeUsd"]) * total_edge_pct / 100.0
 
-    regime = get_market_regime(now_utc)
+    regime = get_market_regime(now_utc, session)
     tier, max_lev = get_volatility_tier(route["ticker"])
 
     funding_skip = funding_entry_gate(funding_apr, history_ok, min_funding_apr)
@@ -180,12 +205,20 @@ def evaluate_exit_signal(
     funding_flip_apr: float = -25.0,
     max_hold_hours: float = 168.0,
     est_roundtrip_pnl_pct: float | None = None,
+    converge_noise_pct: float = 0.10,
 ) -> tuple[bool, str | None]:
     """
     Decide whether an open Spot + HL Short position should exit.
 
-    `funding_apr_pct` should be a short trailing median (callers pass the last
-    24h median of hourly funding) so one noisy hourly print cannot force an exit.
+    `funding_apr_pct` should be a short trailing statistic (callers pass the
+    lower of the last-24h median and trimmed mean of hourly funding) so one
+    noisy hourly print cannot force an exit.
+
+    Prices should be EXECUTABLE (spot sell quote per share, HL ask VWAP for the
+    cover). CONVERGED then needs both the executable basis <= `converge_basis_pct`
+    and an executable round-trip PnL of at least `converge_noise_pct` (noise
+    buffer), so mid-vs-mark noise alone cannot close a position at a loss.
+    Without `est_roundtrip_pnl_pct` (legacy callers) only the basis is checked.
     """
     if cur_spot_px <= 0 or cur_hl_px <= 0:
         return False, None
@@ -200,9 +233,11 @@ def evaluate_exit_signal(
     if est_roundtrip_pnl_pct is not None and est_roundtrip_pnl_pct >= take_profit_net_pct:
         return True, f"TAKE_PROFIT ({est_roundtrip_pnl_pct:+.2f}%)"
 
-    # 3) Basis converged (perp no longer trades at a premium over spot)
+    # 3) Basis converged (perp no longer trades at a premium over spot) AND the
+    #    executable round trip clears the noise buffer
     if cur_basis_pct <= converge_basis_pct and hours_held >= 0.25:
-        return True, f"CONVERGED (basis {cur_basis_pct:+.3f}%)"
+        if est_roundtrip_pnl_pct is None or est_roundtrip_pnl_pct >= converge_noise_pct:
+            return True, f"CONVERGED (basis {cur_basis_pct:+.3f}%)"
 
     # 4) Max holding window reached
     if hours_held >= max_hold_hours:

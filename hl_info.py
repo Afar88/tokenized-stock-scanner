@@ -132,6 +132,42 @@ def median_funding_apr_pct(hourly_rates: Iterable[float]) -> float | None:
     return rate_to_apr_pct(statistics.median(rates))
 
 
+def mean_funding_apr_pct(hourly_rates: Iterable[float]) -> float | None:
+    """Plain mean of hourly funding rates, annualised to APR %. None if empty."""
+    rates = [float(r) for r in hourly_rates]
+    if not rates:
+        return None
+    return rate_to_apr_pct(statistics.fmean(rates))
+
+
+def trimmed_mean_funding_apr_pct(hourly_rates: Iterable[float], trim: float = 0.10) -> float | None:
+    """
+    Mean after dropping the lowest and highest `trim` fraction of hourly rates
+    (10% each side by default), annualised to APR %. None if empty.
+    """
+    rates = sorted(float(r) for r in hourly_rates)
+    if not rates:
+        return None
+    k = int(len(rates) * max(0.0, min(0.49, trim)))
+    core = rates[k:len(rates) - k] if len(rates) - 2 * k > 0 else rates
+    return rate_to_apr_pct(statistics.fmean(core))
+
+
+def conservative_funding_apr_pct(median_apr: float | None, trimmed_mean_apr: float | None) -> tuple[float | None, str]:
+    """
+    The lower (more conservative for a short that receives funding) of the
+    median and the trimmed mean. Returns (apr, basis) with basis
+    "median" | "trimmed_mean" | "none".
+    """
+    if median_apr is None and trimmed_mean_apr is None:
+        return None, "none"
+    if trimmed_mean_apr is None:
+        return median_apr, "median"
+    if median_apr is None:
+        return trimmed_mean_apr, "trimmed_mean"
+    return (median_apr, "median") if median_apr <= trimmed_mean_apr else (trimmed_mean_apr, "trimmed_mean")
+
+
 def fetch_funding_history(
     coin: str,
     start_ms: int,
@@ -168,10 +204,16 @@ def project_funding(
 ) -> dict[str, Any]:
     """
     Turn fundingHistory rows into a projection dict:
-      fundingAprPct          - trailing-median APR over lookback (0.0 if unavailable)
-      fundingApr24hMedianPct - trailing-median APR over the short window (exit signal)
-      fundingAprLatestPct    - most recent reading (display only)
-      fundingHistoryOk       - False when no usable history (projection forced to 0)
+      fundingAprPct             - projection APR: the LOWER of the trailing median
+                                  and the 10% trimmed mean over lookback (0.0 if unavailable)
+      fundingAprMedianPct       - trailing median over lookback (reported)
+      fundingAprMeanPct         - plain mean over lookback (reported; tail-sensitive)
+      fundingAprTrimmedMeanPct  - 10% trimmed mean over lookback (reported)
+      fundingProjectionBasis    - which of median / trimmed_mean was used
+      fundingApr24hMedianPct    - trailing median over the short window (exit signal)
+      fundingApr24hTrimmedMeanPct - trimmed mean over the short window (exit signal)
+      fundingAprLatestPct       - most recent reading (display only)
+      fundingHistoryOk          - False when no usable history (projection forced to 0)
     """
     lb_start = now_ms - int(lookback_days * 86_400_000)
     sw_start = now_ms - int(short_window_hours * 3_600_000)
@@ -186,15 +228,28 @@ def project_funding(
     sw = [rate for t, rate in pts if sw_start <= t <= now_ms]
 
     med = median_funding_apr_pct(lb)
+    mean = mean_funding_apr_pct(lb)
+    tmean = trimmed_mean_funding_apr_pct(lb)
+    proj, basis = conservative_funding_apr_pct(med, tmean)
     med_short = median_funding_apr_pct(sw)
+    tmean_short = trimmed_mean_funding_apr_pct(sw)
     latest = latest_apr_pct
     if latest is None and pts:
         latest = rate_to_apr_pct(pts[-1][1])
 
     ok = med is not None
+
+    def _r(v: float | None) -> float | None:
+        return round(v, 2) if v is not None else None
+
     return {
-        "fundingAprPct": round(med, 2) if ok else 0.0,
+        "fundingAprPct": round(proj, 2) if ok and proj is not None else 0.0,
+        "fundingAprMedianPct": _r(med),
+        "fundingAprMeanPct": _r(mean),
+        "fundingAprTrimmedMeanPct": _r(tmean),
+        "fundingProjectionBasis": basis if ok else "none",
         "fundingApr24hMedianPct": round(med_short, 2) if med_short is not None else None,
+        "fundingApr24hTrimmedMeanPct": _r(tmean_short),
         "fundingAprLatestPct": round(latest, 2) if latest is not None else None,
         "fundingLookbackDays": lookback_days,
         "fundingSamples": len(lb),
@@ -249,3 +304,139 @@ class FundingProjector:
     @property
     def fetch_count(self) -> int:
         return len(self._cache)
+
+
+# ----------------------------------------------------------------------------
+# Margin: per-asset maintenance margin from max leverage
+# ----------------------------------------------------------------------------
+
+# Used when an asset's maxLeverage is unknown: 10x max -> 5% MM (the highest MM
+# among trade.xyz single-stock perps, i.e. the conservative choice).
+CONSERVATIVE_MAINT_MARGIN_RATE = 0.05
+
+
+def maint_margin_rate_for(max_leverage: float | None) -> tuple[float, str]:
+    """
+    Hyperliquid maintenance margin = half of the initial margin at max leverage:
+    mmr = 0.5 / maxLeverage. Returns (rate, source) where source is "meta" or
+    "fallback" (conservative 5%).
+    """
+    try:
+        ml = float(max_leverage) if max_leverage is not None else 0.0
+    except (TypeError, ValueError):
+        ml = 0.0
+    if ml >= 1.0:
+        return round(0.5 / ml, 6), "meta"
+    return CONSERVATIVE_MAINT_MARGIN_RATE, "fallback"
+
+
+def fetch_xyz_max_leverage(post: PostFn = hl_info_post) -> dict[str, float]:
+    """{coin: maxLeverage} from `meta` with dex="xyz" ({} on any failure)."""
+    try:
+        meta = post({"type": "meta", "dex": "xyz"}) or {}
+        return {
+            u["name"]: float(u["maxLeverage"])
+            for u in meta.get("universe") or []
+            if u.get("name") and u.get("maxLeverage")
+        }
+    except Exception:
+        return {}
+
+
+# ----------------------------------------------------------------------------
+# Market history: candles (intra-gap liquidation checks, volatility filter)
+# and realized funding between two timestamps
+# ----------------------------------------------------------------------------
+
+def fetch_candles(
+    coin: str,
+    start_ms: int,
+    end_ms: int,
+    interval: str = "1m",
+    post: PostFn = hl_info_post,
+) -> list[dict[str, Any]]:
+    """HL `candleSnapshot` rows ({t, o, h, l, c, ...}); [] on failure."""
+    try:
+        rows = post({"type": "candleSnapshot",
+                     "req": {"coin": coin, "interval": interval, "startTime": int(start_ms), "endTime": int(end_ms)}})
+        return rows if isinstance(rows, list) else []
+    except Exception:
+        return []
+
+
+def candle_interval_for_gap(gap_ms: int) -> str:
+    """1m candles for gaps up to 3 days (max ~5000 rows per call), 5m beyond that."""
+    return "1m" if gap_ms <= 3 * 86_400_000 else "5m"
+
+
+def range_pct(candles: list[dict[str, Any]]) -> float | None:
+    """(max high - min low) / min low in %, or None without usable candles."""
+    hs, ls = [], []
+    for c in candles or []:
+        try:
+            hs.append(float(c["h"]))
+            ls.append(float(c["l"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+    if not hs or not ls or min(ls) <= 0:
+        return None
+    return (max(hs) - min(ls)) / min(ls) * 100.0
+
+
+class MarketHistory:
+    """
+    Per-run cached access to HL candles and fundingHistory (injectable `post`).
+
+      max_high(coin, start_ms, end_ms) -> highest traded price in the window or None
+      funding_rates(coin, start_ms, end_ms) -> list of hourly rates in (start, end] or None
+      recent_candles(coin, minutes) -> 1m candles for the last `minutes`
+    """
+
+    def __init__(self, post: PostFn = hl_info_post, now_ms: int | None = None) -> None:
+        self._post = post
+        self._now_ms = now_ms
+        self._candles: dict[tuple[str, int], list[dict[str, Any]]] = {}
+        self._lock = threading.Lock()
+
+    def now_ms(self) -> int:
+        return self._now_ms if self._now_ms is not None else int(time.time() * 1000)
+
+    def max_high(self, coin: str, start_ms: int, end_ms: int | None = None) -> float | None:
+        end = int(end_ms if end_ms is not None else self.now_ms())
+        if end <= start_ms:
+            return None
+        rows = fetch_candles(coin, start_ms, end, candle_interval_for_gap(end - int(start_ms)), post=self._post)
+        highs = []
+        for c in rows:
+            try:
+                highs.append(float(c["h"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+        return max(highs) if highs else None
+
+    def funding_rates(self, coin: str, start_ms: int, end_ms: int | None = None) -> list[float] | None:
+        end = int(end_ms if end_ms is not None else self.now_ms())
+        try:
+            rows = fetch_funding_history(coin, int(start_ms), end, post=self._post)
+        except Exception:
+            return None
+        out = []
+        for r in rows:
+            try:
+                t = int(r["time"])
+                if int(start_ms) < t <= end:
+                    out.append(float(r["fundingRate"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+        return out
+
+    def recent_candles(self, coin: str, minutes: int = 60) -> list[dict[str, Any]]:
+        key = (coin, int(minutes))
+        with self._lock:
+            if key in self._candles:
+                return self._candles[key]
+        now = self.now_ms()
+        rows = fetch_candles(coin, now - int(minutes) * 60_000, now, "1m", post=self._post)
+        with self._lock:
+            self._candles[key] = rows
+        return rows
