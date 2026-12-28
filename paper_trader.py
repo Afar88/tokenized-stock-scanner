@@ -28,9 +28,10 @@ from typing import Any, Callable
 from executor import DualVenueExecutor, ExecutionLimits, PaperVenueAdapter
 from hl_info import CONSERVATIVE_MAINT_MARGIN_RATE
 from margin_guard import evaluate_short_margin
+from carry import CarryConfig, carry_exit_reason, conservative
 from signals import evaluate_exit_signal
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 2  # migrations are additive and column-driven (v3 carry columns ride on the same pass)
 
 # Columns added after the first released schema: (name, SQL type + default)
 POSITION_COLUMNS_V2 = [
@@ -45,6 +46,12 @@ POSITION_COLUMNS_V2 = [
     ("stale_since", "TEXT"),
     ("price_source", "TEXT NOT NULL DEFAULT 'mid'"),
     ("delever_reason", "TEXT"),
+    # v3: funding-carry mode
+    ("strategy", "TEXT NOT NULL DEFAULT 'gap'"),
+    ("spot_pnl_usd", "REAL NOT NULL DEFAULT 0.0"),
+    ("perp_pnl_usd", "REAL NOT NULL DEFAULT 0.0"),
+    ("fees_usd", "REAL NOT NULL DEFAULT 0.0"),
+    ("rehedge_count", "INTEGER NOT NULL DEFAULT 0"),
 ]
 
 SCHEMA_V2_TABLES = """
@@ -168,6 +175,7 @@ class PaperTrader:
         self.conn.executescript(SCHEMA)
         self._migrate()
         self._init_meta("reserve_usd", str(float(initial_reserve_usd)))
+        self._init_meta("initial_reserve_usd", str(float(initial_reserve_usd)))
         self.conn.commit()
 
     def _migrate(self) -> None:
@@ -236,6 +244,16 @@ class PaperTrader:
         self.conn.execute(
             "INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)",
             (key, default),
+        )
+
+    def get_meta(self, key: str, default: str | None = None) -> str | None:
+        row = self.conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        return row["value"] if row else default
+
+    def set_meta(self, key: str, value: str) -> None:
+        self.conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, str(value)),
         )
 
     def get_reserve_usd(self) -> float:
@@ -325,6 +343,7 @@ class PaperTrader:
             return {"opened": False, "state": res.state, "reason": res.reason}
 
         size_usd = float(signal["sizeUsd"])
+        strategy = str(signal.get("strategy") or "gap")
         margin_usd = round(size_usd / res.leverage_used, 2)
         mmr = float(signal.get("maintMarginRate") or CONSERVATIVE_MAINT_MARGIN_RATE)
         mult = float(signal.get("multiplier") or 1.0)
@@ -347,9 +366,10 @@ class PaperTrader:
                 liq_price_est, funding_accrued_usd, last_spot_px, last_hl_px,
                 last_funding_apr, unrealized_pnl_usd, margin_status, dist_to_liq_pct,
                 opened_at, last_updated_at, status,
-                raw_qty, multiplier, quote_source, max_leverage, maint_margin_rate, price_source
+                raw_qty, multiplier, quote_source, max_leverage, maint_margin_rate, price_source,
+                strategy, fees_usd
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?, ?, ?, ?, ?, 0.0, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN',
-                      ?, ?, ?, ?, ?, ?)
+                      ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 signal["ticker"],
@@ -373,7 +393,9 @@ class PaperTrader:
                 float(res.spot_fill["fillPx"]),
                 float(res.hl_fill["fillPx"]),
                 float(signal["fundingAprPct"]),
-                float(signal["netEntryUsd"]),
+                # carry: both legs start at their fills, so the opening value is minus the entry fees
+                (-(float(signal["gasUsd"]) + float(signal["hlFeeUsd"])) if strategy == "carry"
+                 else float(signal["netEntryUsd"])),
                 mh.status,
                 mh.dist_to_liq_pct,
                 ts,
@@ -384,14 +406,23 @@ class PaperTrader:
                 signal.get("maxLeverage"),
                 mmr,
                 "executable" if signal.get("executable") else "mid",
+                strategy,
+                round(float(signal["gasUsd"]) + float(signal["hlFeeUsd"]), 6),
             ),
         )
         pos_id = cur.lastrowid
+        if strategy == "carry" and self.get_meta("carry_started_at") is None:
+            self.set_meta("carry_started_at", ts)
         clamp_note = " (clamped by volatility tier)" if res.leverage_clamped else ""
+        carry_note = ""
+        if strategy == "carry":
+            carry_note = (f" | carry F7 {float(signal.get('carryF7') or 0):+.2f}% APR, score "
+                          f"{float(signal.get('carryScoreApr') or 0):+.2f}%")
         self._log_event(
             "OPEN",
             f"Opened ${size_usd:.0f} {signal['symbol']} + {res.leverage_used:.1f}x short {signal['hlCoin']}{clamp_note} "
-            f"| entry net {signal['netEntryPct']:+.3f}% | liq est ${mh.liq_price_est:.2f} ({mh.dist_to_liq_pct:.1f}% away)",
+            f"| entry net {signal['netEntryPct']:+.3f}% | liq est ${mh.liq_price_est:.2f} ({mh.dist_to_liq_pct:.1f}% away)"
+            f"{carry_note}",
             position_id=pos_id,
             ticker=signal["ticker"],
         )
@@ -416,6 +447,10 @@ class PaperTrader:
         risk_caps: Callable[[dict[str, Any]], tuple[float | None, str | None]] | None = None,
         trim_cooldown_hours: float = 4.0,
         converge_noise_pct: float = 0.10,
+        carry_cfg: CarryConfig | None = None,
+        force_exits: dict[int, str] | None = None,
+        only_ids: set[int] | None = None,
+        current_multipliers: dict[str, float] | None = None,
     ) -> list[dict[str, Any]]:
         """
         Mark-to-market every open position, accrue HL funding, run the Stage 4
@@ -442,6 +477,19 @@ class PaperTrader:
         `risk_caps(position) -> (max_leverage | None, reason)` lowers effective
         leverage (notional / collateral) with reserve top-ups, else trims
         (weekend/holiday) or closes (earnings de-risk).
+
+        Strategy
+          Positions opened in carry mode (strategy='carry') have no take-profit,
+          CONVERGED or MAX_HOLD exit: they close on carry.carry_exit_reason
+          (3-day funding below the exit level, or a sharp 24h flip), on a forced
+          exit (`force_exits={id: reason}`, used for rotations) or on the risk
+          rules. Gap positions keep signals.evaluate_exit_signal.
+          `only_ids` limits the pass to those positions (rotation closes).
+
+        Multiplier change
+          `current_multipliers={address: m}`: when a held token's multiplier
+          moved, the short is re-hedged to raw_qty x m (the delta is traded at
+          the HL mark and charged the taker fee) instead of closing.
         """
         ts_now = now or _utcnow()
         now_ms = int(ts_now.timestamp() * 1000)
@@ -451,6 +499,8 @@ class PaperTrader:
 
         for pos in self.list_open_positions():
             pid = pos["id"]
+            if only_ids is not None and pid not in only_ids:
+                continue
             ticker = pos["ticker"]
             hl_key = pos["hl_coin"]
             hl_info = hl_data.get(hl_key) or hl_data.get(ticker)
@@ -496,6 +546,30 @@ class PaperTrader:
             realized_partial = float(pos.get("realized_partial_usd") or 0.0)
             new_funding = float(pos["funding_accrued_usd"])
             funding_source = None
+            strategy = str(pos.get("strategy") or "gap")
+            rehedge_count = int(pos.get("rehedge_count") or 0)
+            entry_hl_px = float(pos["entry_hl_px"])
+
+            # ---- multiplier change: re-hedge the short to raw_qty x new multiplier
+            new_mult = (current_multipliers or {}).get(str(pos["address"]).lower())
+            if new_mult and mark_px is not None and mult > 0 and abs(float(new_mult) - mult) / mult > 1e-9:
+                new_qty = raw_qty * float(new_mult)
+                delta = new_qty - qty
+                fee_usd = abs(delta) * mark_px * pos_hl_exit_fee_pct / 100.0
+                if delta > 0:   # sell more perp at the mark: blend the entry price
+                    entry_hl_px = (qty * entry_hl_px + delta * mark_px) / new_qty
+                else:           # buy back part of the short: book that slice
+                    realized_partial += (entry_hl_px - mark_px) * (-delta)
+                realized_partial -= fee_usd
+                self._log_event("REHEDGE", f"Multiplier {mult:.8f} -> {float(new_mult):.8f}: short {qty:.6f} -> "
+                                f"{new_qty:.6f} shares ({delta:+.6f} at ${mark_px:.4f}, fee ${fee_usd:.4f})", pid, ticker)
+                actions.append({"positionId": pid, "ticker": ticker, "action": "REHEDGE", "deltaQty": round(delta, 8),
+                                "multiplier": float(new_mult)})
+                qty = new_qty
+                qty_at_quote = qty   # the exit quote sells the same raw tokens
+                mult = float(new_mult)
+                rehedge_count += 1
+                pos["entry_hl_px"] = entry_hl_px
 
             # ---- funding (fresh data only)
             if fresh:
@@ -671,8 +745,16 @@ class PaperTrader:
             net_pnl = spot_pnl + perp_pnl + new_funding - entry_costs - est_exit_costs
             net_pnl_pct = (net_pnl / size_usd * 100.0) if size_usd > 0 else 0.0
 
+            if not force_close_reason and force_exits and pid in force_exits:
+                force_close_reason = force_exits[pid]
             if force_close_reason:
                 should_exit, exit_reason = True, force_close_reason
+            elif strategy == "carry":
+                ccfg = carry_cfg or CarryConfig()
+                f3 = conservative(hl_info.get("fundingApr3dMedianPct"), hl_info.get("fundingApr3dTrimmedMeanPct"))
+                f24 = conservative(hl_info.get("fundingApr24hMedianPct"), hl_info.get("fundingApr24hTrimmedMeanPct"))
+                reason = carry_exit_reason(f3, f24, hours_held, ccfg)
+                should_exit, exit_reason = reason is not None, reason
             else:
                 should_exit, exit_reason = evaluate_exit_signal(
                     entry_spot_px=float(pos["entry_spot_px"]),
@@ -695,6 +777,9 @@ class PaperTrader:
                 "margin_status": mh.status, "dist_to_liq_pct": mh.dist_to_liq_pct,
                 "last_updated_at": ts_now.isoformat(), "data_status": "OK", "stale_since": None,
                 "price_source": price_source, "delever_reason": delever_reason,
+                "spot_pnl_usd": round(spot_pnl, 4), "perp_pnl_usd": round(perp_pnl, 4),
+                "fees_usd": round(entry_costs + est_exit_costs, 6),
+                "entry_hl_px": entry_hl_px, "multiplier": mult, "rehedge_count": rehedge_count,
             }
             if should_exit:
                 realized = net_pnl + realized_partial
@@ -715,6 +800,71 @@ class PaperTrader:
 
         self.conn.commit()
         return actions
+
+    def carry_report(self, now: datetime | None = None) -> dict[str, Any]:
+        """
+        Funding-carry book: per position and in total
+          funding earned, fees (HL taker fees + gas; DEX swap fees and price
+          impact are inside the executable spot prices), spot PnL, short PnL,
+          net (incl. trims and re-hedge slices) and APR.
+        Position APR is on that position's capital (spot + margin + buffer).
+        Total APR is on total capital = spot budget (meta carry_budget_usd)
+        + initial reserve + margin posted on open carry positions, over the days
+        since the first carry entry.
+        """
+        ts_now = now or _utcnow()
+        rows = [dict(r) for r in self.conn.execute(
+            "SELECT * FROM positions WHERE strategy = 'carry' ORDER BY id ASC").fetchall()]
+        per: list[dict[str, Any]] = []
+        tot = {"fundingUsd": 0.0, "feesUsd": 0.0, "spotPnlUsd": 0.0, "perpPnlUsd": 0.0, "otherUsd": 0.0, "netUsd": 0.0}
+        for r in rows:
+            is_open = r["status"] == "OPEN"
+            funding = float(r["funding_accrued_usd"] or 0.0)
+            fees = float(r.get("fees_usd") or 0.0)
+            spot = float(r.get("spot_pnl_usd") or 0.0)
+            perp = float(r.get("perp_pnl_usd") or 0.0)
+            partial = float(r.get("realized_partial_usd") or 0.0)
+            if is_open:
+                net = float(r["unrealized_pnl_usd"] or 0.0) + partial
+            else:
+                net = float(r["realized_pnl_usd"] or 0.0)
+            other = net - (funding + spot + perp - fees)   # trims, re-hedges, liquidation adjustments
+            end = ts_now if is_open else _parse_iso(r["closed_at"])
+            days = max(0.0, (end - _parse_iso(r["opened_at"])).total_seconds() / 86400.0)
+            capital = float(r["size_usd"]) + float(r["margin_usd"]) + float(r["buffer_usd"])
+            apr = (net / capital / days * 365.0 * 100.0) if capital > 0 and days >= 1.0 / 24.0 else None
+            per.append({
+                "id": r["id"], "symbol": r["symbol"], "hlCoin": r["hl_coin"], "status": r["status"],
+                "sizeUsd": round(float(r["size_usd"]), 2), "leverage": float(r["leverage"]),
+                "capitalUsd": round(capital, 2), "days": round(days, 2),
+                "fundingUsd": round(funding, 2), "feesUsd": round(fees, 2), "spotPnlUsd": round(spot, 2),
+                "perpPnlUsd": round(perp, 2), "otherUsd": round(other, 2), "netUsd": round(net, 2),
+                "aprPct": round(apr, 2) if apr is not None else None, "lastFundingAprPct": r["last_funding_apr"],
+                "exitReason": r.get("exit_reason"), "openedAt": r["opened_at"], "closedAt": r.get("closed_at"),
+            })
+            for k, v in (("fundingUsd", funding), ("feesUsd", fees), ("spotPnlUsd", spot), ("perpPnlUsd", perp),
+                         ("otherUsd", other), ("netUsd", net)):
+                tot[k] += v
+        budget = float(self.get_meta("carry_budget_usd", "0") or 0.0)
+        init_res = float(self.get_meta("initial_reserve_usd", "0") or 0.0)
+        open_margin = sum(float(r["margin_usd"]) for r in rows if r["status"] == "OPEN")
+        total_capital = budget + init_res + open_margin
+        started = self.get_meta("carry_started_at")
+        days = (ts_now - _parse_iso(started)).total_seconds() / 86400.0 if started else 0.0
+        apr = (tot["netUsd"] / total_capital / days * 365.0 * 100.0) if total_capital > 0 and days >= 1.0 / 24.0 else None
+        open_notional = sum(float(r["size_usd"]) for r in rows if r["status"] == "OPEN")
+        return {
+            "positions": per,
+            "openCount": sum(1 for r in rows if r["status"] == "OPEN"),
+            "closedCount": sum(1 for r in rows if r["status"] != "OPEN"),
+            "rotations": sum(1 for r in rows if str(r.get("exit_reason") or "").startswith("ROTATE")),
+            "totals": {k: round(v, 2) for k, v in tot.items()},
+            "spotBudgetUsd": round(budget, 2), "initialReserveUsd": round(init_res, 2),
+            "openMarginUsd": round(open_margin, 2), "totalCapitalUsd": round(total_capital, 2),
+            "openNotionalUsd": round(open_notional, 2),
+            "startedAt": started, "days": round(days, 2),
+            "aprOnCapitalPct": round(apr, 2) if apr is not None else None,
+        }
 
     def get_report(self) -> dict[str, Any]:
         open_pos = self.list_open_positions()
@@ -759,6 +909,7 @@ class PaperTrader:
             "realizedPartialOpenUsd": round(sum(float(p.get("realized_partial_usd") or 0.0) for p in open_pos), 2),
             "stalePositions": sum(1 for p in open_pos if p.get("data_status") == "STALE"),
             "recentEvents": recent_events,
+            "carry": self.carry_report(),
         }
 
 

@@ -961,6 +961,109 @@ def print_verified_report(verified: list[dict[str, Any]], hold_days: float,
     print()
 
 
+def run_carry_entries(
+    pt: Any, verified: list[dict[str, Any]], snap: dict[str, Any], args: Any, carry_cfg: Any, risk_ctx: Any,
+    multipliers: dict[str, dict[str, Any]] | None, changed: dict[str, float], hl_by_coin: dict[str, dict[str, Any]],
+    exit_quotes: dict[int, Any], caps_fn: Any, cur_mults: dict[str, float], run_now: datetime,
+) -> None:
+    """
+    Carry mode, after open positions were updated: score every quoted route for
+    carry, run the entry rules, then fill free slots with the best pairs (one
+    per HL perp) or rotate at most one held position into a clearly better pair.
+    """
+    from carry import est_exit_cost_pct, conservative, plan_entries, pool_capped_size, scale_route, score_carry_route
+    from executor import ExecutionLimits
+    from risk_rules import INTERIM_LEVERAGE_CAPS
+
+    slot = float(args.size)
+    pool_pct = args.max_pool_share_pct if args.max_pool_share_pct > 0 else None
+    for r in verified:
+        r["strategy"] = "carry"
+        r.update(score_carry_route(r, carry_cfg))
+        if not r.get("skipReason") and r.get("carrySkip"):
+            r["skipReason"] = r["carrySkip"]
+        if not r.get("skipReason"):
+            cap = pool_capped_size(slot, r.get("poolLiqUsd"), pool_pct)
+            r["carrySizeUsd"] = round(cap, 2)
+            if cap < slot * carry_cfg.min_size_fraction:
+                r["skipReason"] = f"CARRY_POOL_TOO_SMALL (cap ${cap:,.0f} < {carry_cfg.min_size_fraction:.0%} of ${slot:,.0f})"
+    snap["riskStats"] = apply_risk_rules(
+        verified, risk_ctx, store=pt, multipliers=multipliers, changed_multipliers=changed,
+        hl_by_coin=hl_by_coin, min_net_pct=-1e9,
+    )
+    open_pos = pt.list_open_positions()
+    held_f7: dict[int, float | None] = {}
+    held_exit: dict[int, float] = {}
+    held_hours: dict[int, float] = {}
+    for p in open_pos:
+        hl = hl_by_coin.get(p["hl_coin"]) or {}
+        held_f7[p["id"]] = conservative(hl.get("fundingAprMedianPct"), hl.get("fundingAprTrimmedMeanPct"))
+        fee_pct = float(hl["hlTakerBps"]) / 100.0 if hl.get("hlTakerBps") is not None else 0.09
+        gas_pct = float(p["entry_gas_usd"]) / float(p["size_usd"]) * 100.0 if float(p["size_usd"]) > 0 else 0.0
+        held_exit[p["id"]] = fee_pct + gas_pct + carry_cfg.exit_dex_min_pct
+        opened = datetime.fromisoformat(p["opened_at"])
+        if opened.tzinfo is None:
+            opened = opened.replace(tzinfo=timezone.utc)
+        held_hours[p["id"]] = (run_now - opened).total_seconds() / 3600.0
+    candidates = [r for r in verified if not r.get("skipReason") and r.get("executable")]
+    plan = plan_entries(candidates, open_pos, held_f7, held_exit, held_hours, carry_cfg)
+
+    rotated = None
+    if plan["rotate"]:
+        rot = plan["rotate"]
+        acts = pt.update_open_positions(
+            {}, hl_by_coin, now=run_now, exec_quotes=exit_quotes, market_history=risk_ctx.history,
+            risk_caps=caps_fn, trim_cooldown_hours=args.trim_cooldown_hours, carry_cfg=carry_cfg,
+            force_exits={rot["closeId"]: rot["reason"]}, only_ids={rot["closeId"]}, current_multipliers=cur_mults,
+        )
+        snap.setdefault("positionActions", []).extend(acts)
+        if any(a.get("action") == "CLOSED" for a in acts):
+            rotated = rot
+    to_open = list(plan["open"]) + ([rotated["route"]] if rotated else [])
+
+    limits = ExecutionLimits(
+        max_open_positions=carry_cfg.slots,
+        max_ticker_notional_usd=max(5_000.0, slot),
+        requested_leverage=args.leverage,
+        min_net_entry_pct=-1e9,     # the carry gate (cost payback, adverse basis) replaces the gap threshold
+        min_total_edge_pct=-1e9,
+        leverage_caps=dict(INTERIM_LEVERAGE_CAPS) if args.leverage_caps == "interim" else None,
+        max_pool_share_pct=pool_pct,
+        one_position_per_coin=True,
+    )
+    chosen = {id(r) for r in to_open}
+    results = []
+    for r in to_open:
+        sig = scale_route(r, float(r.get("carrySizeUsd") or slot))
+        results.append({**pt.try_open_signal(sig, limits, now=run_now), "symbol": r["symbol"]})
+    for r in verified:
+        if id(r) in chosen:
+            continue
+        reason = r.get("skipReason") or "CARRY_NOT_RANKED"
+        pt.log_signal(r, f"SKIP:{reason}")
+    ex_reasons: dict[str, int] = {}
+    for res in results:
+        if not res.get("opened"):
+            k = str(res.get("reason") or "").split(" ")[0].rstrip(":")
+            ex_reasons[k] = ex_reasons.get(k, 0) + 1
+    carry_skips: dict[str, int] = {}
+    for r in verified:
+        k = str(r.get("skipReason") or "").split(" ")[0]
+        if k:
+            carry_skips[k] = carry_skips.get(k, 0) + 1
+    snap["entryStats"] = {"opened": sum(1 for x in results if x.get("opened")), "executorRejects": ex_reasons}
+    snap["carryPlan"] = {
+        "slotUsd": slot, "slots": carry_cfg.slots, "candidates": len(candidates),
+        "opened": [x["symbol"] for x in results if x.get("opened")],
+        "rotation": ({"closeId": rotated["closeId"], "to": rotated["route"]["symbol"], "reason": rotated["reason"]}
+                     if rotated else None),
+        "skipReasons": dict(sorted(carry_skips.items())),
+        "config": {k: getattr(carry_cfg, k) for k in ("entry_apr", "exit_apr", "flip_apr", "max_adverse_pct",
+                                                      "payback_days", "hold_days", "rotate_margin_apr",
+                                                      "min_hold_rotate_hours", "slots")},
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Live Tokenized Stock & Hyperliquid Basis Scanner (Stages 1–4)")
     ap.add_argument("--ticker", nargs="*", help="Filter to specific tickers, e.g. NVDA TSLA")
@@ -1008,6 +1111,19 @@ def main() -> int:
     ap.add_argument("--trim-cooldown-hours", type=float, default=4.0, help="Minimum hours between AUTO_TRIMs of one position (default 4)")
     ap.add_argument("--reserve-usd", type=float, default=5000.0, help="Initial idle USDC reserve for Margin Guard auto-top-up")
     ap.add_argument("--min-net", type=float, default=0.15, help="Min verified net entry %% to open a paper position (default: 0.15)")
+    ap.add_argument("--strategy", choices=["carry", "gap"], default="carry",
+                    help="Paper strategy: 'carry' = hold spot + short perp and collect funding (default); "
+                         "'gap' = the original discount-gap entry with TP/CONVERGED exits")
+    ap.add_argument("--carry-budget-usd", type=float, default=5000.0, help="Carry: total spot budget, split equally over --carry-slots (default 5000)")
+    ap.add_argument("--carry-slots", type=int, default=5, help="Carry: max open pairs, one per HL perp (default 5)")
+    ap.add_argument("--carry-entry-apr", type=float, default=5.0, help="Carry: enter when min(7d, 3d) funding APR %% >= this (default 5)")
+    ap.add_argument("--carry-exit-apr", type=float, default=1.0, help="Carry: exit when 3d funding APR %% < this (default 1)")
+    ap.add_argument("--carry-flip-apr", type=float, default=-25.0, help="Carry: exit on a sharp flip, 24h funding APR %% <= this (default -25)")
+    ap.add_argument("--carry-max-adverse", type=float, default=0.25, help="Carry: max %% the spot buy may sit above the perp's per-share bid (default 0.25)")
+    ap.add_argument("--carry-payback-days", type=float, default=7.0, help="Carry: round-trip cost must be paid back by 7d funding within N days (default 7)")
+    ap.add_argument("--carry-hold-days", type=float, default=30.0, help="Carry: expected hold used to amortise costs in the score (default 30)")
+    ap.add_argument("--carry-rotate-margin", type=float, default=2.0, help="Carry: rotate when a candidate beats the weakest held F7 by this many APR points after switch costs (default 2)")
+    ap.add_argument("--carry-min-hold-rotate-hours", type=float, default=72.0, help="Carry: a position must be this old before it can be rotated out (default 72)")
     ap.add_argument("--db", type=str, default="paper_trades.db", help="SQLite paper-trading database path")
     ap.add_argument("--event-log", type=str, default="", help="Optional JSONL audit log path (local alternative to alerts)")
     ap.add_argument("--json", action="store_true", help="Output raw JSON snapshot to stdout")
@@ -1031,6 +1147,19 @@ def main() -> int:
 
     tfilter = [t.upper() for t in args.ticker] if args.ticker else None
     do_verify = args.verify_quotes or args.paper
+    carry_mode = bool(args.paper and args.strategy == "carry")
+    carry_cfg = None
+    if carry_mode:
+        from carry import CarryConfig
+
+        carry_cfg = CarryConfig(
+            entry_apr=args.carry_entry_apr, exit_apr=args.carry_exit_apr, flip_apr=args.carry_flip_apr,
+            max_adverse_pct=args.carry_max_adverse, payback_days=args.carry_payback_days,
+            hold_days=args.carry_hold_days, rotate_margin_apr=args.carry_rotate_margin,
+            min_hold_rotate_hours=args.carry_min_hold_rotate_hours, slots=max(1, args.carry_slots),
+        )
+        # Equal weight: every pair is quoted (and sized) at budget / slots
+        args.size = round(args.carry_budget_usd / carry_cfg.slots, 2)
 
     while True:
         snap = run_scan(
@@ -1135,13 +1264,19 @@ def main() -> int:
                     info["coin"]: dict(info) for info in snap["hyperliquid"].values()
                 }
                 open_now = pt.list_open_positions()
-                # Exit uses the lower of the last-24h median and trimmed mean (not one hourly print)
+                # Exit uses the lower of the last-24h median and trimmed mean (not one hourly print);
+                # carry positions also read the 3-day and 7-day windows
                 for coin in {p["hl_coin"] for p in open_now}:
                     if coin in hl_by_coin:
                         proj = projector.project(coin, hl_by_coin[coin].get("fundingAprLatestPct"))
-                        hl_by_coin[coin]["fundingApr24hMedianPct"] = proj.get("fundingApr24hMedianPct")
-                        hl_by_coin[coin]["fundingApr24hTrimmedMeanPct"] = proj.get("fundingApr24hTrimmedMeanPct")
+                        for k in ("fundingApr24hMedianPct", "fundingApr24hTrimmedMeanPct", "fundingApr3dMedianPct",
+                                  "fundingApr3dTrimmedMeanPct", "fundingAprMedianPct", "fundingAprTrimmedMeanPct",
+                                  "fundingHistoryOk"):
+                            hl_by_coin[coin][k] = proj.get(k)
                 exit_quotes = build_exit_quotes(open_now, book_cache, multipliers)
+                cur_mults = {a: float(v["multiplier"]) for a, v in (multipliers or {}).items() if v.get("multiplier")}
+                if carry_mode:
+                    pt.set_meta("carry_budget_usd", str(args.carry_budget_usd))
 
                 def _caps(pos: dict[str, Any]) -> tuple[float | None, str | None]:
                     hl = hl_by_coin.get(pos["hl_coin"]) or {}
@@ -1151,35 +1286,41 @@ def main() -> int:
                 snap["positionActions"] = pt.update_open_positions(
                     {}, hl_by_coin, now=run_now, exec_quotes=exit_quotes, market_history=risk_ctx.history,
                     risk_caps=_caps, trim_cooldown_hours=args.trim_cooldown_hours,
-                    converge_noise_pct=args.converge_noise_pct,
+                    converge_noise_pct=args.converge_noise_pct, carry_cfg=carry_cfg, current_multipliers=cur_mults,
                 )
 
-                # 2) Entry rules (earnings, sessions, volatility/news, ex-div, multiplier change, confirmation)
-                snap["riskStats"] = apply_risk_rules(
-                    verified, risk_ctx, store=pt, multipliers=multipliers, changed_multipliers=changed,
-                    hl_by_coin=hl_by_coin, min_net_pct=args.min_net,
-                )
+                if carry_mode:
+                    run_carry_entries(
+                        pt, verified, snap, args, carry_cfg, risk_ctx, multipliers, changed, hl_by_coin,
+                        exit_quotes, _caps, cur_mults, run_now,
+                    )
+                else:
+                    # 2) Entry rules (earnings, sessions, volatility/news, ex-div, multiplier change, confirmation)
+                    snap["riskStats"] = apply_risk_rules(
+                        verified, risk_ctx, store=pt, multipliers=multipliers, changed_multipliers=changed,
+                        hl_by_coin=hl_by_coin, min_net_pct=args.min_net,
+                    )
 
-                # 3) Run executor on verified quotes (paper mode only)
-                limits = ExecutionLimits(
-                    requested_leverage=args.leverage,
-                    min_net_entry_pct=args.min_net,
-                    min_total_edge_pct=0.0,
-                    leverage_caps=dict(INTERIM_LEVERAGE_CAPS) if args.leverage_caps == "interim" else None,
-                    max_pool_share_pct=args.max_pool_share_pct if args.max_pool_share_pct > 0 else None,
-                )
-                entry_results = []
-                for sig in verified:
-                    entry_results.append(pt.try_open_signal(sig, limits, now=run_now))
-                ex_reasons: dict[str, int] = {}
-                for res in entry_results:
-                    if not res.get("opened"):
-                        k = str(res.get("reason") or "").split(" ")[0].rstrip(":")
-                        if k.startswith("SKIP_SIGNAL"):
-                            continue
-                        ex_reasons[k] = ex_reasons.get(k, 0) + 1
-                snap["entryStats"] = {"opened": sum(1 for r in entry_results if r.get("opened")),
-                                      "executorRejects": ex_reasons}
+                    # 3) Run executor on verified quotes (paper mode only)
+                    limits = ExecutionLimits(
+                        requested_leverage=args.leverage,
+                        min_net_entry_pct=args.min_net,
+                        min_total_edge_pct=0.0,
+                        leverage_caps=dict(INTERIM_LEVERAGE_CAPS) if args.leverage_caps == "interim" else None,
+                        max_pool_share_pct=args.max_pool_share_pct if args.max_pool_share_pct > 0 else None,
+                    )
+                    entry_results = []
+                    for sig in verified:
+                        entry_results.append(pt.try_open_signal(sig, limits, now=run_now))
+                    ex_reasons: dict[str, int] = {}
+                    for res in entry_results:
+                        if not res.get("opened"):
+                            k = str(res.get("reason") or "").split(" ")[0].rstrip(":")
+                            if k.startswith("SKIP_SIGNAL"):
+                                continue
+                            ex_reasons[k] = ex_reasons.get(k, 0) + 1
+                    snap["entryStats"] = {"opened": sum(1 for r in entry_results if r.get("opened")),
+                                          "executorRejects": ex_reasons}
 
                 paper_report = pt.get_report()
                 snap["paperReport"] = paper_report
