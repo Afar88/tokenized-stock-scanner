@@ -108,6 +108,8 @@ def fetch_hyperliquid_xyz() -> dict[str, dict[str, Any]]:
                 "deployerFeeScale": u.get("deployerFeeScale"),
                 "hlTakerBps": taker_bps,
                 "hlFeeSource": fee_src,
+                "maxLeverage": float(u["maxLeverage"]) if u.get("maxLeverage") else None,
+                "onlyIsolated": bool(u.get("onlyIsolated")),
                 "openInterestUsd": round(oi_coins * mark, 2),
                 "vol24hUsd": round(vol_24h, 2),
             }
@@ -586,6 +588,7 @@ def print_report(snapshot: dict[str, Any], top_n: int = 18) -> None:
 def build_route_candidates(
     snapshot: dict[str, Any],
     sanity_band_pct: float = 5.0,
+    multipliers: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """
     Cheap pre-filter for Spot-buy + HL-short routes (no quote calls).
@@ -622,7 +625,9 @@ def build_route_candidates(
             if not pools:
                 excluded.append({**row, "reason": "NO_HEALTHY_POOL"})
                 continue
-            dex_px = min(float(pl["priceUsd"]) for pl in pools)
+            dex_px_raw = min(float(pl["priceUsd"]) for pl in pools)
+            m = ((multipliers or {}).get(tok["address"].lower()) or {}).get("multiplier") or 1.0
+            dex_px = dex_px_raw / float(m)  # DexScreener prices raw tokens; compare per share
             mark = float(hl["markPx"])
             dev_pct = (dex_px - mark) / mark * 100.0
             if abs(dev_pct) > sanity_band_pct:
@@ -631,7 +636,9 @@ def build_route_candidates(
             eligible.append({
                 **row,
                 "token": tok,
-                "dexPx": dex_px,
+                "dexPx": dex_px_raw,
+                "dexPxPerShare": round(dex_px, 6),
+                "poolLiqUsd": round(sum(float(pl["liqUsd"]) for pl in pools), 2),
                 "hlMark": mark,
                 "dsBasisPct": round((mark - dex_px) / dex_px * 100.0, 3),
             })
@@ -664,6 +671,8 @@ def select_and_quote_routes(
     workers: int = 8,
     quote_route_fn: Any = None,
     hl_book_cache: Any = None,
+    multipliers: dict[str, dict[str, Any]] | None = None,
+    session: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """
     Stage 1 & 2: select Spot-buy + HL-short routes and price them from
@@ -687,7 +696,7 @@ def select_and_quote_routes(
     size_usd = float(snapshot["params"]["tradeSizeUsd"])
     hl_by_coin = {info["coin"]: info for info in snapshot["hyperliquid"].values()}
 
-    eligible, excluded = build_route_candidates(snapshot, sanity_band_pct=sanity_band_pct)
+    eligible, excluded = build_route_candidates(snapshot, sanity_band_pct=sanity_band_pct, multipliers=multipliers)
 
     coins = sorted({c["hlCoin"] for c in eligible})
     funding_by_coin: dict[str, dict[str, Any]] = {}
@@ -713,12 +722,16 @@ def select_and_quote_routes(
         for c in to_quote:
             finfo = funding_by_coin.get(c["hlCoin"]) or {}
             bps, src = hl_taker_bps_for(hl_by_coin.get(c["hlCoin"]), hl_fee_bps)
-            futs_v.append(ex.submit(
+            kw: dict[str, Any] = {"dex_price_estimate": c["dexPx"], "hl_book_cache": hl_book_cache}
+            if multipliers is not None:
+                kw["multiplier_info"] = multipliers.get(c["token"]["address"].lower()) or {"multiplier": None,
+                                                                                      "flags": ["MULTIPLIER_UNKNOWN"]}
+            fut = ex.submit(
                 quote_route_fn, c["ticker"], c["token"], c["hlCoin"], size_usd, bps,
-                float(finfo.get("fundingAprPct") or 0.0), finfo, src,
-                dex_price_estimate=c["dexPx"], hl_book_cache=hl_book_cache,
-            ))
-        for fut in concurrent.futures.as_completed(futs_v):
+                float(finfo.get("fundingAprPct") or 0.0), finfo, src, **kw,
+            )
+            futs_v.append((fut, c))
+        for fut, c in futs_v:
             try:
                 res = fut.result()
             except Exception as e:  # never let one route kill the scan
@@ -726,7 +739,13 @@ def select_and_quote_routes(
                 print(f"[quote] route failed: {type(e).__name__}: {e}", file=sys.stderr)
             if not res:
                 continue
-            scored = score_verified_route(res, hold_days=hold_days, min_funding_apr=min_funding_apr)
+            hl_meta = hl_by_coin.get(c["hlCoin"]) or {}
+            res.setdefault("poolLiqUsd", c.get("poolLiqUsd"))
+            if hl_meta.get("maxLeverage"):
+                from hl_info import maint_margin_rate_for
+                res.setdefault("maxLeverage", hl_meta["maxLeverage"])
+                res.setdefault("maintMarginRate", maint_margin_rate_for(hl_meta["maxLeverage"])[0])
+            scored = score_verified_route(res, hold_days=hold_days, min_funding_apr=min_funding_apr, session=session)
             if res.get("netEntryPct") is None:
                 scored["totalEdgePct"] = None
                 scored["totalEdgeUsd"] = None
@@ -764,6 +783,102 @@ def select_and_quote_routes(
         "fallbacks": fallbacks,
     }
     return routes, stats
+
+
+def route_key(r: dict[str, Any]) -> str:
+    return f"{r['ticker']}|{r['chain']}|{str(r.get('address') or '').lower()}"
+
+
+def apply_risk_rules(
+    routes: list[dict[str, Any]],
+    ctx: Any,
+    store: Any = None,
+    multipliers: dict[str, dict[str, Any]] | None = None,
+    changed_multipliers: dict[str, float] | None = None,
+    hl_by_coin: dict[str, dict[str, Any]] | None = None,
+    min_net_pct: float = 0.15,
+) -> dict[str, Any]:
+    """
+    Run the entry rules (risk_rules.evaluate_entry_rules: earnings, sessions,
+    volatility/news, ex-dividend, multiplier change) on every executable route,
+    then the 2-consecutive-run confirmation, which needs `store` (the paper
+    ledger) to persist per-route state. Mutates routes in place:
+      riskBlocks       - every rule that blocks the route this run
+      skipReason       - unchanged if already set, else the first risk block
+      regimeLeverageCap / minLiqDistPct - consumed by the executor
+    Returns stats: ruleBlocks {rule: routes blocked}, firstBlock {rule: routes
+    for which it was the deciding reason}, confirmations.
+    """
+    from risk_rules import evaluate_entry_rules
+    from signals import get_volatility_tier
+
+    cfg = ctx.cfg
+    hl_by_coin = hl_by_coin or {}
+    changed = {k.lower() for k in (changed_multipliers or {})}
+    max_age_s = cfg.route_state_max_age_min * 60.0
+    rule_blocks: dict[str, int] = {}
+    first_block: dict[str, int] = {}
+    awaiting = 0
+    for r in routes:
+        if not r.get("executable") or r.get("netEntryPct") is None:
+            continue
+        tier = get_volatility_tier(r["ticker"])[0]
+        hl = hl_by_coin.get(r.get("hlCoin")) or {}
+        addr = str(r.get("address") or "").lower()
+        key = route_key(r)
+        prev = store.get_route_state(key) if store is not None else None
+        if prev and prev.get("lastSeen") and (ctx.now - prev["lastSeen"]).total_seconds() > max_age_s:
+            prev = None  # too old to compare against
+        blocks, extras = evaluate_entry_rules(
+            r, ctx, tier=tier, max_leverage=r.get("maxLeverage") or hl.get("maxLeverage"), hl_info=hl,
+            mult_info=(multipliers or {}).get(addr), mult_changed=addr in changed, prev_state=prev,
+        )
+        r.update({k: v for k, v in extras.items() if v is not None})
+        upstream = r.get("skipReason")
+        qualifies = not upstream and not blocks and float(r["netEntryPct"]) >= min_net_pct
+        consec = 0
+        if qualifies:
+            consec = (int(prev["consec"]) + 1) if prev else 1
+            if consec < cfg.confirm_runs:
+                blocks.append("AWAIT_CONFIRMATION")
+                awaiting += 1
+        r["signalRuns"] = consec
+        if store is not None:
+            store.set_route_state(key, r.get("grossSpreadPct"), r.get("netEntryPct"), consec, ctx.now)
+        if blocks:
+            r["riskBlocks"] = blocks
+            for b in dict.fromkeys(blocks):
+                rule_blocks[b] = rule_blocks.get(b, 0) + 1
+            if not upstream:
+                r["skipReason"] = blocks[0]
+                first_block[blocks[0]] = first_block.get(blocks[0], 0) + 1
+                r["flags"] = list(r.get("flags") or []) + ["RISK_BLOCKED"]
+                if "ACTIONABLE_EDGE" in r["flags"]:
+                    r["flags"].remove("ACTIONABLE_EDGE")
+    if store is not None:
+        store.conn.commit()
+    return {"ruleBlocks": dict(sorted(rule_blocks.items())), "firstBlock": dict(sorted(first_block.items())),
+            "awaitingConfirmation": awaiting, "session": ctx.session}
+
+
+def build_exit_quotes(
+    positions: list[dict[str, Any]],
+    book_cache: Any,
+    multipliers: dict[str, dict[str, Any]] | None = None,
+    sell_quote_fn: Any = None,
+) -> dict[int, dict[str, Any] | None]:
+    """Executable exit quote per open position (None = leg unavailable -> STALE)."""
+    from quotes import quote_position_exit
+
+    out: dict[int, dict[str, Any] | None] = {}
+    for p in positions:
+        m = ((multipliers or {}).get(p["address"].lower()) or {}).get("multiplier") or p.get("multiplier") or 1.0
+        try:
+            out[p["id"]] = quote_position_exit(p, book_cache.get(p["hl_coin"]), m, sell_quote_fn=sell_quote_fn)
+        except Exception as e:  # noqa: BLE001
+            print(f"[exit-quote] #{p['id']} failed: {type(e).__name__}: {e}", file=sys.stderr)
+            out[p["id"]] = None
+    return out
 
 
 def _count_reasons(rows: list[dict[str, Any]]) -> dict[str, int]:
@@ -869,6 +984,28 @@ def main() -> int:
     ap.add_argument("--paper", action="store_true", help="Stages 1–4: run full paper-trading cycle (implies --verify-quotes)")
     ap.add_argument("--paper-report", action="store_true", help="Print SQLite paper-trading portfolio & margin guard report")
     ap.add_argument("--leverage", type=float, default=1.0, help="Target HL short leverage 1.0–5.0 (clamped by volatility tier)")
+    ap.add_argument("--leverage-caps", choices=["interim", "tier"], default="interim",
+                    help="Per-tier leverage caps: 'interim' = volatile 1x / standard 2x / bluechip 3x (default); "
+                         "'tier' = long-run caps in signals.VOLATILITY_TIERS (2x/3x/5x)")
+    ap.add_argument("--no-multipliers", action="store_true", help="Do not read share multipliers (treat 1 raw token = 1 share; NOT recommended)")
+    ap.add_argument("--no-earnings-rule", action="store_true", help="Disable the earnings blackout / pre-report de-risk")
+    ap.add_argument("--earnings-unknown", choices=["block", "allow"], default="block",
+                    help="When every earnings source fails for a stock: block entry (default) or only flag it")
+    ap.add_argument("--earnings-pre-hours", type=float, default=48.0, help="Entry blackout before a confirmed report (default 48)")
+    ap.add_argument("--earnings-pre-hours-unconfirmed", type=float, default=72.0, help="Entry blackout before an unconfirmed report (default 72)")
+    ap.add_argument("--earnings-post-hours", type=float, default=24.0, help="Entry blackout after a report (default 24)")
+    ap.add_argument("--earnings-derisk-hours", type=float, default=6.0, help="Cut open positions to <=1x this many hours before a report (default 6)")
+    ap.add_argument("--no-regime-rule", action="store_true", help="Disable the weekend/holiday leverage cap and internal-pricing entry block")
+    ap.add_argument("--weekend-max-leverage", type=float, default=1.0, help="Leverage cap in the weekend/holiday window (default 1.0)")
+    ap.add_argument("--weekend-max-leverage-bluechip", type=float, default=1.5, help="Same, for 20x-max bluechips (default 1.5)")
+    ap.add_argument("--no-vol-filter", action="store_true", help="Disable the volatility/news entry filter and 2-run confirmation")
+    ap.add_argument("--confirm-runs", type=int, default=2, help="Consecutive runs a route must signal before entry (default 2)")
+    ap.add_argument("--max-spread-jump", type=float, default=0.30, help="Skip if the gross spread moved more than this many points since the last run (default 0.30)")
+    ap.add_argument("--max-mark-oracle-gap", type=float, default=0.5, help="Skip if |mark - oracle| exceeds this %% (default 0.5)")
+    ap.add_argument("--no-exdiv-rule", action="store_true", help="Disable the ex-dividend / multiplier-change entry guard")
+    ap.add_argument("--max-pool-share-pct", type=float, default=2.0, help="Max open notional per token as %% of its healthy-pool liquidity (default 2; 0 disables)")
+    ap.add_argument("--converge-noise-pct", type=float, default=0.10, help="CONVERGED exit needs executable net PnL >= this %% (default 0.10)")
+    ap.add_argument("--trim-cooldown-hours", type=float, default=4.0, help="Minimum hours between AUTO_TRIMs of one position (default 4)")
     ap.add_argument("--reserve-usd", type=float, default=5000.0, help="Initial idle USDC reserve for Margin Guard auto-top-up")
     ap.add_argument("--min-net", type=float, default=0.15, help="Min verified net entry %% to open a paper position (default: 0.15)")
     ap.add_argument("--db", type=str, default="paper_trades.db", help="SQLite paper-trading database path")
@@ -906,6 +1043,47 @@ def main() -> int:
             hl_taker_bps=args.hl_taker_bps,
         )
         projector = FundingProjector(lookback_days=args.funding_lookback_days)
+        run_now = datetime.now(timezone.utc)
+
+        # Share multipliers for every token in the snapshot (one batched call per chain)
+        multipliers: dict[str, dict[str, Any]] | None = None
+        if do_verify and not args.no_multipliers:
+            from multipliers import read_multipliers
+
+            toks = [t for tinfo in snap["tickers"].values() for t in tinfo["tokens"]]
+            multipliers = read_multipliers(toks, run_now.timestamp())
+            snap["multipliers"] = {
+                k: {kk: v.get(kk) for kk in ("symbol", "chain", "issuer", "multiplier", "source", "pending", "paused", "flags")}
+                for k, v in multipliers.items()
+            }
+
+        risk_ctx = None
+        book_cache = None
+        if args.paper:
+            from hl_info import MarketHistory
+            from quotes import HLBookCache
+            from risk_rules import RiskConfig, RiskContext
+
+            rcfg = RiskConfig(
+                earnings_enabled=not args.no_earnings_rule,
+                earnings_unknown_blocks=args.earnings_unknown == "block",
+                earnings_pre_hours=args.earnings_pre_hours,
+                earnings_pre_hours_unconfirmed=args.earnings_pre_hours_unconfirmed,
+                earnings_post_hours=args.earnings_post_hours,
+                earnings_derisk_hours=args.earnings_derisk_hours,
+                regime_enabled=not args.no_regime_rule,
+                weekend_max_leverage=args.weekend_max_leverage,
+                weekend_max_leverage_bluechip_20x=args.weekend_max_leverage_bluechip,
+                vol_enabled=not args.no_vol_filter,
+                confirm_runs=args.confirm_runs if not args.no_vol_filter else 1,
+                max_spread_jump_pts=args.max_spread_jump,
+                max_mark_oracle_gap_pct=args.max_mark_oracle_gap,
+                exdiv_enabled=not args.no_exdiv_rule,
+            )
+            history = MarketHistory()
+            risk_ctx = RiskContext(run_now, rcfg, market_history=history, tickers=list(snap["tickers"].keys()))
+            snap["session"] = risk_ctx.session
+            book_cache = HLBookCache(retries=1)
 
         verified: list[dict[str, Any]] = []
         if do_verify:
@@ -921,6 +1099,9 @@ def main() -> int:
                 projector=projector,
                 sanity_band_pct=args.sanity_band_pct,
                 workers=args.quote_workers,
+                hl_book_cache=book_cache,
+                multipliers=multipliers,
+                session=(risk_ctx.session if risk_ctx else None),
             )
             snap["verifiedQuotes"] = verified
             snap["quoteStats"] = quote_stats
@@ -942,31 +1123,63 @@ def main() -> int:
                 event_log_path=args.event_log or None,
             )
             try:
-                # 1) Mark-to-market open positions using best healthy pool price + HL live data
-                spot_px_map: dict[str, float] = {}
-                for tinfo in snap["tickers"].values():
-                    for pool in tinfo["pools"]:
-                        if pool["isHealthy"]:
-                            key = pool["address"].lower()
-                            spot_px_map.setdefault(key, float(pool["priceUsd"]))
+                from risk_rules import INTERIM_LEVERAGE_CAPS
+                from signals import get_volatility_tier
+
+                # 0) Multiplier change detection against the last stored run
+                changed = pt.record_token_multipliers(multipliers or {}, run_now) if multipliers else {}
+                snap["multiplierChanges"] = changed
+
+                # 1) Mark-to-market open positions on EXECUTABLE exit quotes + HL live data
                 hl_by_coin = {
                     info["coin"]: dict(info) for info in snap["hyperliquid"].values()
                 }
-                # Exit uses the last-24h median funding (not one hourly print)
-                for coin in {p["hl_coin"] for p in pt.list_open_positions()}:
+                open_now = pt.list_open_positions()
+                # Exit uses the lower of the last-24h median and trimmed mean (not one hourly print)
+                for coin in {p["hl_coin"] for p in open_now}:
                     if coin in hl_by_coin:
                         proj = projector.project(coin, hl_by_coin[coin].get("fundingAprLatestPct"))
                         hl_by_coin[coin]["fundingApr24hMedianPct"] = proj.get("fundingApr24hMedianPct")
-                pt.update_open_positions(spot_px_map, hl_by_coin)
+                        hl_by_coin[coin]["fundingApr24hTrimmedMeanPct"] = proj.get("fundingApr24hTrimmedMeanPct")
+                exit_quotes = build_exit_quotes(open_now, book_cache, multipliers)
 
-                # 2) Run executor on verified quotes (paper mode only)
+                def _caps(pos: dict[str, Any]) -> tuple[float | None, str | None]:
+                    hl = hl_by_coin.get(pos["hl_coin"]) or {}
+                    return risk_ctx.position_leverage_cap(pos["ticker"], get_volatility_tier(pos["ticker"])[0],
+                                                          pos.get("max_leverage") or hl.get("maxLeverage"))
+
+                snap["positionActions"] = pt.update_open_positions(
+                    {}, hl_by_coin, now=run_now, exec_quotes=exit_quotes, market_history=risk_ctx.history,
+                    risk_caps=_caps, trim_cooldown_hours=args.trim_cooldown_hours,
+                    converge_noise_pct=args.converge_noise_pct,
+                )
+
+                # 2) Entry rules (earnings, sessions, volatility/news, ex-div, multiplier change, confirmation)
+                snap["riskStats"] = apply_risk_rules(
+                    verified, risk_ctx, store=pt, multipliers=multipliers, changed_multipliers=changed,
+                    hl_by_coin=hl_by_coin, min_net_pct=args.min_net,
+                )
+
+                # 3) Run executor on verified quotes (paper mode only)
                 limits = ExecutionLimits(
                     requested_leverage=args.leverage,
                     min_net_entry_pct=args.min_net,
                     min_total_edge_pct=0.0,
+                    leverage_caps=dict(INTERIM_LEVERAGE_CAPS) if args.leverage_caps == "interim" else None,
+                    max_pool_share_pct=args.max_pool_share_pct if args.max_pool_share_pct > 0 else None,
                 )
+                entry_results = []
                 for sig in verified:
-                    pt.try_open_signal(sig, limits)
+                    entry_results.append(pt.try_open_signal(sig, limits, now=run_now))
+                ex_reasons: dict[str, int] = {}
+                for res in entry_results:
+                    if not res.get("opened"):
+                        k = str(res.get("reason") or "").split(" ")[0].rstrip(":")
+                        if k.startswith("SKIP_SIGNAL"):
+                            continue
+                        ex_reasons[k] = ex_reasons.get(k, 0) + 1
+                snap["entryStats"] = {"opened": sum(1 for r in entry_results if r.get("opened")),
+                                      "executorRejects": ex_reasons}
 
                 paper_report = pt.get_report()
                 snap["paperReport"] = paper_report
