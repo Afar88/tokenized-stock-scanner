@@ -6,3 +6,7 @@ __pycache__/
 *.log
 snapshot.json
 live_snapshot.json
+*.db
+*.db-journal
+*.db-wal
+*.jsonl

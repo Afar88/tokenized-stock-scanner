@@ -61,9 +61,45 @@ python3 scanner.py --json --out snapshot.json
 | `--min-liq` | `25000` | Minimum total pool liquidity (USD) |
 | `--min-vol` | `500` | Minimum 24h pool volume (USD) |
 | `--min-side` | `5000` | Minimum depth on **each** side of the pool (USD) |
+| `--verify-quotes` | off | Stage 1: verify top Spot/HL routes with **Jupiter Lite**, **KyberSwap**, and **Hyperliquid `l2Book`** |
+| `--max-verify` | `12` | Maximum candidate Spot/HL routes to verify with live aggregator quotes |
+| `--hold-days` | `3` | Stage 2: target holding horizon (days) for funding-carry Total Edge scoring |
+| `--paper` | off | Stages 1–4: run full paper-trading cycle (implies `--verify-quotes`, dry-run only) |
+| `--paper-report` | off | Print SQLite paper-trading portfolio, margin health, and closed trade stats |
+| `--leverage` | `1.0` | Target HL short leverage (`1.0–5.0`, clamped by per-ticker volatility tier) |
+| `--reserve-usd` | `5000` | Initial idle USDC reserve for Stage 4 Margin Guard auto-top-up |
+| `--min-net` | `0.15` | Minimum verified net entry `%` required to open a paper position |
+| `--db` | `paper_trades.db` | SQLite paper-trading database path (gitignored) |
+| `--event-log` | none | Optional local JSONL audit trail (no external alert service required) |
 | `--json` | off | Print full JSON snapshot to stdout |
 | `--out` | none | Write JSON snapshot to a file |
 | `--watch` | `0` | Re-scan every `N` seconds (`0` = run once) |
+
+## Stages 1–4 Automation Engine (No External Keys, Dry-Run Default)
+
+| Stage | Module | What It Does |
+| :--- | :--- | :--- |
+| **Stage 1** | [`quotes.py`](./quotes.py) | Fetches **real executable DEX quotes** (Jupiter Lite on Solana, KyberSwap on Ethereum/Base/BSC with exact on-chain decimals verified in `tokens.json`) and walks **Hyperliquid `l2Book`** bids/asks for true VWAP fill prices. |
+| **Stage 2** | [`signals.py`](./signals.py) | Computes `Total Edge = Entry Net + Expected Funding − Exit Costs`, classifies US open vs after-hours/weekend regimes, flags negative-funding traps (e.g. `SOXL`), and enforces volatility-tier leverage caps (`volatile ≤ 2x`, `standard ≤ 3x`, `bluechip ≤ 5x`). |
+| **Stage 3** | [`executor.py`](./executor.py) | Two-legged `PRECHECK → SPOT_LEG → CONFIRM → HL_SHORT_LEG → ACTIVE` state machine with automatic **spot rollback** if leg 2 fails, daily loss limits, max position caps, and an explicit live-trading gate (`LIVE_TRADING_ENABLED=1` + custom wallet adapter required). |
+| **Stage 4** | [`margin_guard.py`](./margin_guard.py) + [`paper_trader.py`](./paper_trader.py) | SQLite ledger tracking funding accrual, simulated isolated short liquidation price, `WARN` (`<25%`), `TOP_UP` from idle reserve (`<15%`), `AUTO_TRIM` fallback, liquidation handling, and auto-exit rules. |
+
+```bash
+# Verify top Spot/HL routes with real aggregator quotes + HL l2Book
+python3 scanner.py --verify-quotes --size 1000 --hold-days 3
+
+# Run full Stages 1–4 paper-trading loop every 30s (dry-run, zero risk)
+python3 scanner.py --paper --leverage 5 --min-net 0.15 --watch 30 --event-log events.jsonl
+
+# Inspect portfolio, margin health, and closed trade win rate
+python3 scanner.py --paper-report
+
+# Run offline deterministic unit tests
+python3 -m unittest discover -s tests -v
+```
+
+### Real-World Catch from Live Quote Verification
+During US market hours on Dec 28, 2026, raw DexScreener mid-prices showed phantom positive spreads on `MUon` (`$731.62`), `NVDAon` (`$139.65`), and `GOOGLx` (`$288.16`). Stage 1 executable verification immediately caught that real buy quotes were **$746.29** (KyberSwap `MUon`), **$141.65** (KyberSwap `NVDAon`), and **$290.06** (Jupiter `GOOGLx`)—all *losses* vs Hyperliquid `l2Book` shorts—so the paper trader logged them and refused to open a single losing trade.
 
 ## Interactive Dashboard (`index.html`)
 
@@ -77,6 +113,6 @@ Open [`index.html`](./index.html) directly in any browser (or serve it via GitHu
 ## Important Caveats
 
 - **Cross-issuer tokens cannot be bridged to each other.** Do not send `NVDAB` (BSC) to a Solana `NVDAx` address.
-- **Check exact pool fee tiers.** Some V3 pools (including Ethereum `communityV3`) charge `0.30%–1.00%` swap fees per leg. Adjust `--fee-bps` or the dashboard slider before trusting a spread.
-- **Slippage is an estimate.** CLMM/DLMM pools can have tighter or steeper slippage depending on active tick concentration. Always verify the live quote in an aggregator before swapping.
+- **Check exact pool fee tiers.** Some V3 pools (including Ethereum `communityV3`) charge `0.30%–1.00%` swap fees per leg. Use `--verify-quotes` or adjust `--fee-bps` before trusting a spread.
+- **Live execution is strictly gated off by default.** No private keys are stored or read by this repo, and no external alert service (e.g., Telegram) is configured.
 - This project is for research and educational purposes—**not financial advice**.

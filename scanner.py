@@ -547,20 +547,131 @@ def print_report(snapshot: dict[str, Any], top_n: int = 18) -> None:
     print("  SPOT/HL PERP = buy discounted spot + 1x short Hyperliquid xyz perp (mind funding APR).\n")
 
 
+def verify_top_spot_hl_routes(
+    snapshot: dict[str, Any],
+    max_candidates: int = 12,
+    hold_days: float = 3.0,
+    hl_fee_bps: float = 4.5,
+) -> list[dict[str, Any]]:
+    """
+    Stage 1 & 2: Take top Spot-vs-HL candidates from DexScreener scan and verify
+    each with REAL executable aggregator quotes (Jupiter / KyberSwap) + REAL
+    Hyperliquid `l2Book` order-book fill VWAP, then compute Total Edge Score.
+    """
+    from quotes import verify_spot_vs_hl_route
+    from signals import score_verified_route
+
+    size_usd = float(snapshot["params"]["tradeSizeUsd"])
+    # Pick unique (ticker, issuer, chain) Spot/HL pairs sorted by grossSpreadPct descending
+    seen: set[tuple[str, str, str]] = set()
+    candidates: list[tuple[str, dict[str, Any], str, float]] = []
+
+    raw_hl = [o for o in snapshot["opportunities"] if o["type"] == "spot_vs_hl_perp"]
+    raw_hl.sort(key=lambda o: o["grossSpreadPct"] + max(0.0, o.get("fundingAprPct", 0.0) * 0.01), reverse=True)
+
+    for o in raw_hl:
+        t = o["ticker"]
+        buy = o["buy"]
+        key = (t, buy["issuer"], buy["chain"])
+        if key in seen:
+            continue
+        tinfo = snapshot["tickers"].get(t)
+        if not tinfo or not tinfo.get("hyperliquid"):
+            continue
+        tok = next(
+            (tk for tk in tinfo["tokens"] if tk["issuer"] == buy["issuer"] and tk["chain"] == buy["chain"]),
+            None,
+        )
+        if not tok:
+            continue
+        seen.add(key)
+        funding_apr = float((snapshot["hyperliquid"].get(t) or {}).get("fundingAprPct") or 0.0)
+        candidates.append((t, tok, tinfo["hyperliquid"], funding_apr))
+        if len(candidates) >= max_candidates:
+            break
+
+    verified: list[dict[str, Any]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+        futs = [
+            ex.submit(verify_spot_vs_hl_route, t, tok, hl_coin, size_usd, hl_fee_bps, fapr)
+            for t, tok, hl_coin, fapr in candidates
+        ]
+        for fut in concurrent.futures.as_completed(futs):
+            res = fut.result()
+            if res:
+                verified.append(score_verified_route(res, hold_days=hold_days))
+
+    verified.sort(key=lambda r: r["totalEdgePct"], reverse=True)
+    return verified
+
+
+def print_verified_report(verified: list[dict[str, Any]], hold_days: float) -> None:
+    if not verified:
+        print("\n--- Verified Executable Quotes (Stage 1 & 2): none returned ---")
+        return
+    from signals import get_market_regime
+
+    reg = get_market_regime()
+    print(
+        f"\n--- Stage 1 & 2 Verified Executable Quotes "
+        f"(Jupiter/KyberSwap + HL l2Book | regime={reg['regime']} | hold={hold_days:g}d) ---"
+    )
+    print(
+        f"{'Ticker':<6} {'DEX Quote':<22} {'HL L2 Short':<19} "
+        f"{'Entry Net':>10} {'Fund APR':>9} {'Tot Edge':>9} {'Source / Flags'}"
+    )
+    print("-" * 124)
+    for r in verified:
+        dex_s = f"{r['symbol']} ({r['chain'][:3]}) ${r['buyPx']:.2f}"
+        hl_s = f"{r['hlCoin']} ${r['hlShortVwap']:.2f}"
+        flags = ",".join(r["flags"]) if r["flags"] else "—"
+        print(
+            f"{r['ticker']:<6} {dex_s:<22} {hl_s:<19} "
+            f"{r['netEntryPct']:>+9.3f}% {r['fundingAprPct']:>+8.2f}% "
+            f"{r['totalEdgePct']:>+8.3f}% {r['buySource']} (gas ${r['gasUsd']:.2f}) | {flags}"
+        )
+    print()
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Live Tokenized Stock & Hyperliquid Basis Scanner")
+    ap = argparse.ArgumentParser(description="Live Tokenized Stock & Hyperliquid Basis Scanner (Stages 1–4)")
     ap.add_argument("--ticker", nargs="*", help="Filter to specific tickers, e.g. NVDA TSLA")
     ap.add_argument("--size", type=float, default=1000.0, help="Trade size in USD (default: 1000)")
-    ap.add_argument("--fee-bps", type=float, default=5.0, help="DEX fee per leg in bps (default: 5)")
+    ap.add_argument("--fee-bps", type=float, default=5.0, help="DEX fee per leg in bps for DexScreener scan (default: 5)")
     ap.add_argument("--min-liq", type=float, default=25000.0, help="Min pool liquidity USD (default: 25000)")
     ap.add_argument("--min-vol", type=float, default=500.0, help="Min 24h volume USD (default: 500)")
     ap.add_argument("--min-side", type=float, default=5000.0, help="Min depth on EACH side USD (default: 5000)")
+    ap.add_argument("--verify-quotes", action="store_true", help="Stage 1: verify top Spot/HL routes via Jupiter/KyberSwap + HL l2Book")
+    ap.add_argument("--max-verify", type=int, default=12, help="Max candidate routes to verify with live aggregator quotes (default: 12)")
+    ap.add_argument("--hold-days", type=float, default=3.0, help="Stage 2: target holding horizon in days for funding carry score (default: 3)")
+    ap.add_argument("--paper", action="store_true", help="Stages 1–4: run full paper-trading cycle (implies --verify-quotes)")
+    ap.add_argument("--paper-report", action="store_true", help="Print SQLite paper-trading portfolio & margin guard report")
+    ap.add_argument("--leverage", type=float, default=1.0, help="Target HL short leverage 1.0–5.0 (clamped by volatility tier)")
+    ap.add_argument("--reserve-usd", type=float, default=5000.0, help="Initial idle USDC reserve for Margin Guard auto-top-up")
+    ap.add_argument("--min-net", type=float, default=0.15, help="Min verified net entry %% to open a paper position (default: 0.15)")
+    ap.add_argument("--db", type=str, default="paper_trades.db", help="SQLite paper-trading database path")
+    ap.add_argument("--event-log", type=str, default="", help="Optional JSONL audit log path (local alternative to alerts)")
     ap.add_argument("--json", action="store_true", help="Output raw JSON snapshot to stdout")
     ap.add_argument("--out", type=str, help="Save JSON snapshot to file path")
     ap.add_argument("--watch", type=int, default=0, help="Re-scan every N seconds")
     args = ap.parse_args()
 
+    if args.paper_report and not (args.paper or args.verify_quotes or args.watch):
+        from paper_trader import PaperTrader, print_paper_report
+
+        pt = PaperTrader(db_path=args.db, initial_reserve_usd=args.reserve_usd)
+        try:
+            rep = pt.get_report()
+            if args.json:
+                print(json.dumps(rep, indent=2))
+            else:
+                print_paper_report(rep)
+        finally:
+            pt.close()
+        return 0
+
     tfilter = [t.upper() for t in args.ticker] if args.ticker else None
+    do_verify = args.verify_quotes or args.paper
 
     while True:
         snap = run_scan(
@@ -571,12 +682,65 @@ def main() -> int:
             min_vol_usd=args.min_vol,
             min_side_usd=args.min_side,
         )
+
+        verified: list[dict[str, Any]] = []
+        if do_verify:
+            verified = verify_top_spot_hl_routes(
+                snap,
+                max_candidates=args.max_verify,
+                hold_days=args.hold_days,
+            )
+            snap["verifiedQuotes"] = verified
+
+        paper_report = None
+        if args.paper:
+            from executor import ExecutionLimits
+            from paper_trader import PaperTrader, print_paper_report
+
+            pt = PaperTrader(
+                db_path=args.db,
+                initial_reserve_usd=args.reserve_usd,
+                event_log_path=args.event_log or None,
+            )
+            try:
+                # 1) Mark-to-market open positions using best healthy pool price + HL live data
+                spot_px_map: dict[str, float] = {}
+                for tinfo in snap["tickers"].values():
+                    for pool in tinfo["pools"]:
+                        if pool["isHealthy"]:
+                            key = pool["address"].lower()
+                            spot_px_map.setdefault(key, float(pool["priceUsd"]))
+                hl_by_coin = {
+                    info["coin"]: info for info in snap["hyperliquid"].values()
+                }
+                pt.update_open_positions(spot_px_map, hl_by_coin)
+
+                # 2) Run executor on verified quotes (paper mode only)
+                limits = ExecutionLimits(
+                    requested_leverage=args.leverage,
+                    min_net_entry_pct=args.min_net,
+                    min_total_edge_pct=0.0,
+                )
+                for sig in verified:
+                    pt.try_open_signal(sig, limits)
+
+                paper_report = pt.get_report()
+                snap["paperReport"] = paper_report
+            finally:
+                pt.close()
+
         if args.out:
             Path(args.out).write_text(json.dumps(snap, indent=2), encoding="utf-8")
         if args.json:
             print(json.dumps(snap, indent=2))
         else:
             print_report(snap)
+            if do_verify:
+                print_verified_report(verified, args.hold_days)
+            if paper_report is not None:
+                from paper_trader import print_paper_report
+
+                print_paper_report(paper_report)
 
         if args.watch <= 0:
             break
