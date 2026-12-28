@@ -1,0 +1,44 @@
+name: HIP-4 paper market-maker
+
+# One PAPER run of the HIP-4 outcome-market maker (hip4/). Read-only public data:
+# no keys, no wallet, no orders. Triggered every ~10 minutes by an outside timer
+# (cron-job.org -> workflow_dispatch), so there is deliberately no schedule here.
+# Ledger + reports live on the orphan branch `hip4-data`. See hip4/README.md.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write   # push the hip4-data branch
+
+concurrency:
+  group: hip4-paper
+  cancel-in-progress: false
+
+jobs:
+  paper:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Offline tests (fake data)
+        run: python3 -m unittest discover -s hip4/tests
+
+      - name: Restore ledger from hip4-data
+        run: bash hip4/data_branch.sh restore hip4-data
+
+      - name: Paper run (fills, settlement, quotes, reports)
+        run: python3 hip4/paper_mm.py --data-dir hip4-data
+
+      - name: Save ledger + reports to hip4-data
+        run: |
+          if [ -n "$(ls -A hip4-data 2>/dev/null)" ]; then
+            bash hip4/data_branch.sh save hip4-data
+          else
+            echo "nothing to save"
+          fi

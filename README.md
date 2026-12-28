@@ -364,6 +364,16 @@ Open [`index.html`](./index.html) directly in any browser (or serve it via GitHu
 - Visual **Price Map** chart comparing US reference price, Hyperliquid mark price, and every healthy pool across chains
 - **Hyperliquid Perps** and **All Pools** explorer tables
 
+## HIP-4 paper market-maker (`hip4/`)
+
+A separate, self-contained **paper** market-maker for Hyperliquid HIP-4 outcome markets lives in [`hip4/`](hip4/README.md):
+$30 pretend capital, $10 minimum orders, one market at a time (daily SOL/ETH/BTC price binaries first, then stock/index
+binaries), lognormal fair value from the HL perp, conservative paper fills (a later public print must trade through
+our price), settlement at expiry and a 20% drawdown pause. Public data only: no keys, no wallet, no orders.
+It runs via [`.github/workflows/hip4-paper.yml`](.github/workflows/hip4-paper.yml) (`workflow_dispatch`, called by an
+outside timer every ~10 minutes) and writes its ledger and reports to the orphan branch `hip4-data`.
+Tests: `python3 -m unittest discover -s hip4/tests -v`.
+
 ## Important Caveats
 
 - **Cross-issuer tokens cannot be bridged to each other.** Do not send `NVDAB` (BSC) to a Solana `NVDAx` address.
