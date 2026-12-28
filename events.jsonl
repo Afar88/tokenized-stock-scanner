@@ -1,0 +1,107 @@
+{"ts": "2026-12-28T17:54:06.175835+00:00", "event": "REJECTED", "ticker": "AMZN", "reason": "NET_ENTRY_TOO_LOW (+0.009% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.176962+00:00", "event": "REJECTED", "ticker": "TSLA", "reason": "NET_ENTRY_TOO_LOW (-0.017% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.177892+00:00", "event": "REJECTED", "ticker": "TSLA", "reason": "NET_ENTRY_TOO_LOW (-0.028% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.178850+00:00", "event": "REJECTED", "ticker": "AMZN", "reason": "NET_ENTRY_TOO_LOW (-0.029% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.179814+00:00", "event": "REJECTED", "ticker": "MU", "reason": "NET_ENTRY_TOO_LOW (-0.041% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.180727+00:00", "event": "REJECTED", "ticker": "NFLX", "reason": "NET_ENTRY_TOO_LOW (-0.051% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.181683+00:00", "event": "REJECTED", "ticker": "AAPL", "reason": "NET_ENTRY_TOO_LOW (-0.064% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.182555+00:00", "event": "REJECTED", "ticker": "AMD", "reason": "NET_ENTRY_TOO_LOW (-0.079% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.183472+00:00", "event": "REJECTED", "ticker": "PLTR", "reason": "NET_ENTRY_TOO_LOW (-0.079% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.184687+00:00", "event": "REJECTED", "ticker": "AVGO", "reason": "NET_ENTRY_TOO_LOW (-0.085% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.185540+00:00", "event": "REJECTED", "ticker": "GOOGL", "reason": "NET_ENTRY_TOO_LOW (-0.089% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.186475+00:00", "event": "REJECTED", "ticker": "ORCL", "reason": "NET_ENTRY_TOO_LOW (-0.089% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.187395+00:00", "event": "REJECTED", "ticker": "CRCL", "reason": "NET_ENTRY_TOO_LOW (-0.098% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.188286+00:00", "event": "REJECTED", "ticker": "CRCL", "reason": "NET_ENTRY_TOO_LOW (-0.099% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.189128+00:00", "event": "REJECTED", "ticker": "INTC", "reason": "NET_ENTRY_TOO_LOW (-0.100% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.190024+00:00", "event": "REJECTED", "ticker": "HOOD", "reason": "NET_ENTRY_TOO_LOW (-0.109% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.194681+00:00", "event": "REJECTED", "ticker": "META", "reason": "NET_ENTRY_TOO_LOW (-0.138% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.195702+00:00", "event": "REJECTED", "ticker": "TSLA", "reason": "NET_ENTRY_TOO_LOW (-0.138% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.196692+00:00", "event": "REJECTED", "ticker": "LLY", "reason": "NET_ENTRY_TOO_LOW (-0.145% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.197587+00:00", "event": "REJECTED", "ticker": "CRCL", "reason": "NET_ENTRY_TOO_LOW (-0.150% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.198656+00:00", "event": "REJECTED", "ticker": "MSTR", "reason": "NET_ENTRY_TOO_LOW (-0.159% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.199912+00:00", "event": "REJECTED", "ticker": "GOOGL", "reason": "NET_ENTRY_TOO_LOW (-0.187% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.200777+00:00", "event": "REJECTED", "ticker": "MSFT", "reason": "NET_ENTRY_TOO_LOW (-0.190% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.201742+00:00", "event": "REJECTED", "ticker": "NVDA", "reason": "NET_ENTRY_TOO_LOW (-0.197% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.202889+00:00", "event": "REJECTED", "ticker": "MRVL", "reason": "NET_ENTRY_TOO_LOW (-0.212% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.203812+00:00", "event": "REJECTED", "ticker": "AAPL", "reason": "NET_ENTRY_TOO_LOW (-0.217% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.204767+00:00", "event": "REJECTED", "ticker": "COIN", "reason": "NET_ENTRY_TOO_LOW (-0.232% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.205641+00:00", "event": "REJECTED", "ticker": "HOOD", "reason": "NET_ENTRY_TOO_LOW (-0.237% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.206803+00:00", "event": "REJECTED", "ticker": "NVDA", "reason": "NET_ENTRY_TOO_LOW (-0.254% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.207909+00:00", "event": "REJECTED", "ticker": "NVDA", "reason": "NET_ENTRY_TOO_LOW (-0.263% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.208891+00:00", "event": "REJECTED", "ticker": "BABA", "reason": "NET_ENTRY_TOO_LOW (-0.271% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.209772+00:00", "event": "REJECTED", "ticker": "META", "reason": "NET_ENTRY_TOO_LOW (-0.356% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.210769+00:00", "event": "REJECTED", "ticker": "GOOGL", "reason": "NET_ENTRY_TOO_LOW (-0.367% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.211721+00:00", "event": "REJECTED", "ticker": "NFLX", "reason": "NET_ENTRY_TOO_LOW (-0.371% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.212650+00:00", "event": "REJECTED", "ticker": "SOXL", "reason": "NET_ENTRY_TOO_LOW (-0.372% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.213634+00:00", "event": "REJECTED", "ticker": "MSTR", "reason": "NET_ENTRY_TOO_LOW (-0.385% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.214649+00:00", "event": "REJECTED", "ticker": "AAPL", "reason": "NET_ENTRY_TOO_LOW (-0.434% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.215645+00:00", "event": "REJECTED", "ticker": "MSTR", "reason": "NET_ENTRY_TOO_LOW (-0.503% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.216511+00:00", "event": "REJECTED", "ticker": "META", "reason": "NET_ENTRY_TOO_LOW (-0.525% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.217660+00:00", "event": "REJECTED", "ticker": "AMZN", "reason": "NET_ENTRY_TOO_LOW (-0.525% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.218726+00:00", "event": "REJECTED", "ticker": "INTC", "reason": "NET_ENTRY_TOO_LOW (-0.644% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.219901+00:00", "event": "REJECTED", "ticker": "MSFT", "reason": "NET_ENTRY_TOO_LOW (-0.674% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.220868+00:00", "event": "REJECTED", "ticker": "PLTR", "reason": "NET_ENTRY_TOO_LOW (-0.707% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.221810+00:00", "event": "REJECTED", "ticker": "HOOD", "reason": "NET_ENTRY_TOO_LOW (-0.715% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.223098+00:00", "event": "REJECTED", "ticker": "INTC", "reason": "NET_ENTRY_TOO_LOW (-0.732% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.224327+00:00", "event": "REJECTED", "ticker": "CRCL", "reason": "NET_ENTRY_TOO_LOW (-0.749% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.225253+00:00", "event": "REJECTED", "ticker": "MSFT", "reason": "NET_ENTRY_TOO_LOW (-0.963% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.226377+00:00", "event": "REJECTED", "ticker": "MU", "reason": "NET_ENTRY_TOO_LOW (-0.977% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.227435+00:00", "event": "REJECTED", "ticker": "NVDA", "reason": "NET_ENTRY_TOO_LOW (-1.100% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.228622+00:00", "event": "REJECTED", "ticker": "TSLA", "reason": "NET_ENTRY_TOO_LOW (-1.236% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.229703+00:00", "event": "REJECTED", "ticker": "AVGO", "reason": "NET_ENTRY_TOO_LOW (-1.281% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.230888+00:00", "event": "REJECTED", "ticker": "TSM", "reason": "NET_ENTRY_TOO_LOW (-1.286% < +0.150%)"}
+{"ts": "2026-12-28T17:54:06.231974+00:00", "event": "REJECTED", "ticker": "MRVL", "reason": "NET_ENTRY_TOO_LOW (-1.679% < +0.150%)"}
+{"ts": "2026-12-28T21:00:08.321606+00:00", "event": "REJECTED", "ticker": "NVDA", "reason": "NET_ENTRY_TOO_LOW (+0.035% < +0.150%)"}
+{"ts": "2026-12-28T21:00:08.322807+00:00", "event": "REJECTED", "ticker": "TSLA", "reason": "NET_ENTRY_TOO_LOW (-0.006% < +0.150%)"}
+{"ts": "2026-12-28T21:00:08.323903+00:00", "event": "REJECTED", "ticker": "GOOGL", "reason": "NET_ENTRY_TOO_LOW (-0.015% < +0.150%)"}
+{"ts": "2026-12-28T21:00:08.324830+00:00", "event": "REJECTED", "ticker": "NVDA", "reason": "NET_ENTRY_TOO_LOW (-0.027% < +0.150%)"}
+{"ts": "2026-12-28T21:00:08.325768+00:00", "event": "REJECTED", "ticker": "GOOGL", "reason": "NET_ENTRY_TOO_LOW (-0.052% < +0.150%)"}
+{"ts": "2026-12-28T21:00:08.326713+00:00", "event": "REJECTED", "ticker": "CRCL", "reason": "NET_ENTRY_TOO_LOW (-0.053% < +0.150%)"}
+{"ts": "2026-12-28T21:00:08.327563+00:00", "event": "REJECTED", "ticker": "NVDA", "reason": "NET_ENTRY_TOO_LOW (-0.063% < +0.150%)"}
+{"ts": "2026-12-28T21:00:08.328422+00:00", "event": "REJECTED", "ticker": "AMZN", "reason": "NET_ENTRY_TOO_LOW (-0.065% < +0.150%)"}
+{"ts": "2026-12-28T21:00:08.329514+00:00", "event": "REJECTED", "ticker": "ORCL", "reason": "NET_ENTRY_TOO_LOW (-0.069% < +0.150%)"}
+{"ts": "2026-12-28T21:00:08.330453+00:00", "event": "REJECTED", "ticker": "META", "reason": "NET_ENTRY_TOO_LOW (-0.070% < +0.150%)"}
+{"ts": "2026-12-28T21:00:08.331388+00:00", "event": "REJECTED", "ticker": "TSLA", "reason": "NET_ENTRY_TOO_LOW (-0.085% < +0.150%)"}
+{"ts": "2026-12-28T21:00:08.332306+00:00", "event": "REJECTED", "ticker": "CRCL", "reason": "NET_ENTRY_TOO_LOW (-0.086% < +0.150%)"}
+{"ts": "2026-12-28T21:00:08.333132+00:00", "event": "REJECTED", "ticker": "AAPL", "reason": "NET_ENTRY_TOO_LOW (-0.087% < +0.150%)"}
+{"ts": "2026-12-28T21:00:08.334079+00:00", "event": "REJECTED", "ticker": "HOOD", "reason": "NET_ENTRY_TOO_LOW (-0.096% < +0.150%)"}
+{"ts": "2026-12-28T21:00:08.334968+00:00", "event": "REJECTED", "ticker": "INTC", "reason": "SKIP_SIGNAL: VOL_15M"}
+{"ts": "2026-12-28T21:00:08.335833+00:00", "event": "REJECTED", "ticker": "AMD", "reason": "SKIP_SIGNAL: VOL_15M"}
+{"ts": "2026-12-28T21:00:08.336717+00:00", "event": "REJECTED", "ticker": "PLTR", "reason": "SKIP_SIGNAL: FUNDING_BELOW_MIN"}
+{"ts": "2026-12-28T21:00:08.337609+00:00", "event": "REJECTED", "ticker": "CRCL", "reason": "NET_ENTRY_TOO_LOW (-0.144% < +0.150%)"}
+{"ts": "2026-12-28T21:00:08.338478+00:00", "event": "REJECTED", "ticker": "TSLA", "reason": "NET_ENTRY_TOO_LOW (-0.147% < +0.150%)"}
+{"ts": "2026-12-28T21:00:08.339376+00:00", "event": "REJECTED", "ticker": "NFLX", "reason": "NET_ENTRY_TOO_LOW (-0.152% < +0.150%)"}
+{"ts": "2026-12-28T21:00:08.340211+00:00", "event": "REJECTED", "ticker": "GOOGL", "reason": "NET_ENTRY_TOO_LOW (-0.166% < +0.150%)"}
+{"ts": "2026-12-28T21:00:08.341116+00:00", "event": "REJECTED", "ticker": "MSFT", "reason": "NET_ENTRY_TOO_LOW (-0.171% < +0.150%)"}
+{"ts": "2026-12-28T21:00:08.342015+00:00", "event": "REJECTED", "ticker": "LLY", "reason": "NET_ENTRY_TOO_LOW (-0.172% < +0.150%)"}
+{"ts": "2026-12-28T21:00:08.342860+00:00", "event": "REJECTED", "ticker": "AVGO", "reason": "NET_ENTRY_TOO_LOW (-0.194% < +0.150%)"}
+{"ts": "2026-12-28T21:00:08.343733+00:00", "event": "REJECTED", "ticker": "MSTR", "reason": "NET_ENTRY_TOO_LOW (-0.198% < +0.150%)"}
+{"ts": "2026-12-28T21:00:08.344575+00:00", "event": "REJECTED", "ticker": "AAPL", "reason": "NET_ENTRY_TOO_LOW (-0.217% < +0.150%)"}
+{"ts": "2026-12-28T21:00:08.345471+00:00", "event": "REJECTED", "ticker": "AMZN", "reason": "NET_ENTRY_TOO_LOW (-0.231% < +0.150%)"}
+{"ts": "2026-12-28T21:00:08.346461+00:00", "event": "REJECTED", "ticker": "AVGO", "reason": "NET_ENTRY_TOO_LOW (-0.248% < +0.150%)"}
+{"ts": "2026-12-28T21:00:08.347658+00:00", "event": "REJECTED", "ticker": "META", "reason": "NET_ENTRY_TOO_LOW (-0.253% < +0.150%)"}
+{"ts": "2026-12-28T21:00:08.348517+00:00", "event": "REJECTED", "ticker": "MU", "reason": "SKIP_SIGNAL: EX_DIVIDEND"}
+{"ts": "2026-12-28T21:00:08.349434+00:00", "event": "REJECTED", "ticker": "MSFT", "reason": "NET_ENTRY_TOO_LOW (-0.278% < +0.150%)"}
+{"ts": "2026-12-28T21:00:08.350330+00:00", "event": "REJECTED", "ticker": "MU", "reason": "SKIP_SIGNAL: EX_DIVIDEND"}
+{"ts": "2026-12-28T21:00:08.351250+00:00", "event": "REJECTED", "ticker": "AAPL", "reason": "NET_ENTRY_TOO_LOW (-0.288% < +0.150%)"}
+{"ts": "2026-12-28T21:00:08.352145+00:00", "event": "REJECTED", "ticker": "SOXL", "reason": "SKIP_SIGNAL: FUNDING_BELOW_MIN"}
+{"ts": "2026-12-28T21:00:08.352993+00:00", "event": "REJECTED", "ticker": "PLTR", "reason": "SKIP_SIGNAL: FUNDING_BELOW_MIN"}
+{"ts": "2026-12-28T21:00:08.353875+00:00", "event": "REJECTED", "ticker": "COIN", "reason": "NET_ENTRY_TOO_LOW (-0.342% < +0.150%)"}
+{"ts": "2026-12-28T21:00:08.354820+00:00", "event": "REJECTED", "ticker": "MSTR", "reason": "NET_ENTRY_TOO_LOW (-0.343% < +0.150%)"}
+{"ts": "2026-12-28T21:00:08.355671+00:00", "event": "REJECTED", "ticker": "HOOD", "reason": "NET_ENTRY_TOO_LOW (-0.356% < +0.150%)"}
+{"ts": "2026-12-28T21:00:08.356545+00:00", "event": "REJECTED", "ticker": "BABA", "reason": "NET_ENTRY_TOO_LOW (-0.365% < +0.150%)"}
+{"ts": "2026-12-28T21:00:08.357400+00:00", "event": "REJECTED", "ticker": "MRVL", "reason": "SKIP_SIGNAL: VOL_15M"}
+{"ts": "2026-12-28T21:00:08.358277+00:00", "event": "REJECTED", "ticker": "AMZN", "reason": "NET_ENTRY_TOO_LOW (-0.415% < +0.150%)"}
+{"ts": "2026-12-28T21:00:08.359149+00:00", "event": "REJECTED", "ticker": "META", "reason": "NET_ENTRY_TOO_LOW (-0.429% < +0.150%)"}
+{"ts": "2026-12-28T21:00:08.359939+00:00", "event": "REJECTED", "ticker": "INTC", "reason": "SKIP_SIGNAL: VOL_15M"}
+{"ts": "2026-12-28T21:00:08.360825+00:00", "event": "REJECTED", "ticker": "TSLA", "reason": "NET_ENTRY_TOO_LOW (-0.505% < +0.150%)"}
+{"ts": "2026-12-28T21:00:08.361798+00:00", "event": "REJECTED", "ticker": "MSTR", "reason": "NET_ENTRY_TOO_LOW (-0.520% < +0.150%)"}
+{"ts": "2026-12-28T21:00:08.362638+00:00", "event": "REJECTED", "ticker": "NFLX", "reason": "NET_ENTRY_TOO_LOW (-0.530% < +0.150%)"}
+{"ts": "2026-12-28T21:00:08.363522+00:00", "event": "REJECTED", "ticker": "NVDA", "reason": "SKIP_SIGNAL: MULTIPLIER_UNKNOWN"}
+{"ts": "2026-12-28T21:00:08.364413+00:00", "event": "REJECTED", "ticker": "INTC", "reason": "SKIP_SIGNAL: VOL_15M"}
+{"ts": "2026-12-28T21:00:08.365489+00:00", "event": "REJECTED", "ticker": "HOOD", "reason": "NET_ENTRY_TOO_LOW (-0.593% < +0.150%)"}
+{"ts": "2026-12-28T21:00:08.366421+00:00", "event": "REJECTED", "ticker": "CRCL", "reason": "SKIP_SIGNAL: MULTIPLIER_UNKNOWN"}
+{"ts": "2026-12-28T21:00:08.367296+00:00", "event": "REJECTED", "ticker": "MSFT", "reason": "NET_ENTRY_TOO_LOW (-0.675% < +0.150%)"}
+{"ts": "2026-12-28T21:00:08.368163+00:00", "event": "REJECTED", "ticker": "TSM", "reason": "NET_ENTRY_TOO_LOW (-0.766% < +0.150%)"}
+{"ts": "2026-12-28T21:00:08.369046+00:00", "event": "REJECTED", "ticker": "MU", "reason": "SKIP_SIGNAL: MULTIPLIER_UNKNOWN"}
+{"ts": "2026-12-28T21:00:08.369908+00:00", "event": "REJECTED", "ticker": "MRVL", "reason": "SKIP_SIGNAL: MULTIPLIER_UNKNOWN"}
