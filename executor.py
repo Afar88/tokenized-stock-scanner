@@ -134,6 +134,10 @@ class DualVenueExecutor:
         if self.live_mode and os.environ.get("LIVE_TRADING_ENABLED") != "1":
             return False, "BLOCKED_LIVE: set LIVE_TRADING_ENABLED=1 and supply a live wallet adapter", 1.0, "standard", False
 
+        # Never enter a route priced from a non-executable source (e.g. DexScreener mid)
+        if signal.get("executable") is False or signal.get("quoteSource") == "dexscreener_estimate":
+            return False, "NON_EXECUTABLE_QUOTE: route has no executable quote", 1.0, signal.get("volatilityTier", "standard"), False
+
         if signal.get("skipReason"):
             return False, f"SKIP_SIGNAL: {signal['skipReason']}", 1.0, signal.get("volatilityTier", "standard"), False
 

@@ -117,7 +117,9 @@ def score_verified_route(
     regime = get_market_regime(now_utc)
     tier, max_lev = get_volatility_tier(route["ticker"])
 
-    skip_reason = funding_entry_gate(funding_apr, history_ok, min_funding_apr)
+    funding_skip = funding_entry_gate(funding_apr, history_ok, min_funding_apr)
+    # An upstream block (non-executable quote, missing HL book) always wins
+    skip_reason = route.get("skipReason") or funding_skip
 
     flags: list[str] = []
     if not history_ok:
@@ -126,9 +128,9 @@ def score_verified_route(
         flags.append("NEGATIVE_FUNDING_TRAP")
     elif funding_apr >= 10.0:
         flags.append("HIGH_POSITIVE_CARRY")
-    if skip_reason == "FUNDING_BELOW_MIN":
+    if funding_skip == "FUNDING_BELOW_MIN":
         flags.append("FUNDING_BELOW_MIN")
-    if regime["isWeekendOrAfterHours"] and route["grossSpreadPct"] >= 0.40:
+    if regime["isWeekendOrAfterHours"] and float(route.get("grossSpreadPct") or 0.0) >= 0.40:
         flags.append("OFF_HOURS_DISLOCATION")
     if entry_net > 0 and total_edge_pct > 0 and skip_reason is None:
         flags.append("ACTIONABLE_EDGE")

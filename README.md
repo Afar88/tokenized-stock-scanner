@@ -61,8 +61,12 @@ python3 scanner.py --json --out snapshot.json
 | `--min-liq` | `25000` | Minimum total pool liquidity (USD) |
 | `--min-vol` | `500` | Minimum 24h pool volume (USD) |
 | `--min-side` | `5000` | Minimum depth on **each** side of the pool (USD) |
-| `--verify-quotes` | off | Stage 1: verify top Spot/HL routes with **Jupiter Lite**, **KyberSwap**, and **Hyperliquid `l2Book`** |
-| `--max-verify` | `12` | Maximum candidate Spot/HL routes to verify with live aggregator quotes |
+| `--verify-quotes` | off | Stage 1: price Spot/HL routes from **executable quotes** (per-chain fallback chain, see below) and **Hyperliquid `l2Book`** |
+| `--rank-by` | `executable` | `executable`: quote **every** eligible route and rank by executable entry net. `dexscreener`: legacy, rank by DexScreener basis and quote only the top `--max-verify` |
+| `--max-quotes` | `60` | Cap on routes sent for executable quotes in `--rank-by executable` (each route makes 1 call, up to 3 if fallbacks are needed) |
+| `--max-verify` | `12` | Routes to quote in `--rank-by dexscreener` |
+| `--quote-workers` | `8` | Concurrent quote threads (per-host throttling and backoff still apply) |
+| `--sanity-band-pct` | `5` | Pre-filter: drop a route when its cheapest healthy pool's DexScreener price is more than this `%` from the HL mark |
 | `--hold-days` | `3` | Stage 2: target holding horizon (days) for funding-carry Total Edge scoring |
 | `--funding-lookback-days` | `7` | Trailing window (days) of hourly HL `fundingHistory` used for the **median** funding projection |
 | `--min-funding-apr` | `0.0` | Entry gate: only enter when the trailing-median funding APR `%` is **strictly greater** than this |
@@ -82,14 +86,17 @@ python3 scanner.py --json --out snapshot.json
 
 | Stage | Module | What It Does |
 | :--- | :--- | :--- |
-| **Stage 1** | [`quotes.py`](./quotes.py) | Fetches **real executable DEX quotes** (Jupiter Lite on Solana, KyberSwap on Ethereum/Base/BSC with exact on-chain decimals verified in `tokens.json`) and walks **Hyperliquid `l2Book`** bids/asks for true VWAP fill prices. |
+| **Stage 1** | [`quotes.py`](./quotes.py) | Fetches **real executable DEX quotes** through a per-chain fallback chain (Jupiter Lite → Raydium → LI.FI on Solana; KyberSwap → Velora → LI.FI on Ethereum/Base/BSC, exact on-chain decimals from `tokens.json`) and walks **Hyperliquid `l2Book`** bids/asks for true VWAP fill prices. |
 | **Stage 2** | [`signals.py`](./signals.py) + [`hl_info.py`](./hl_info.py) | Computes `Total Edge = Entry Net + Expected Funding − Exit Costs` with funding projected from a **trailing 7-day median** of hourly HL funding, gates entry on median APR `> --min-funding-apr`, classifies US open vs after-hours/weekend regimes, flags negative-funding traps (e.g. `SOXL`), and enforces volatility-tier leverage caps (`volatile ≤ 2x`, `standard ≤ 3x`, `bluechip ≤ 5x`). |
 | **Stage 3** | [`executor.py`](./executor.py) | Two-legged `PRECHECK → SPOT_LEG → CONFIRM → HL_SHORT_LEG → ACTIVE` state machine with automatic **spot rollback** if leg 2 fails, daily loss limits, max position caps, and an explicit live-trading gate (`LIVE_TRADING_ENABLED=1` + custom wallet adapter required). |
 | **Stage 4** | [`margin_guard.py`](./margin_guard.py) + [`paper_trader.py`](./paper_trader.py) | SQLite ledger tracking funding accrual, simulated isolated short liquidation price, `WARN` (`<25%`), `TOP_UP` from idle reserve (`<15%`), `AUTO_TRIM` fallback, liquidation handling, and auto-exit rules. |
 
 ```bash
-# Verify top Spot/HL routes with real aggregator quotes + HL l2Book
+# Quote every eligible Spot/HL route and rank by executable entry net
 python3 scanner.py --verify-quotes --size 1000 --hold-days 3
+
+# Legacy: rank by DexScreener basis, quote only the top 12
+python3 scanner.py --verify-quotes --rank-by dexscreener --max-verify 12
 
 # Run full Stages 1–4 paper-trading loop every 30s (dry-run, zero risk)
 python3 scanner.py --paper --leverage 5 --min-net 0.15 --watch 30 --event-log events.jsonl
@@ -100,6 +107,45 @@ python3 scanner.py --paper-report
 # Run offline deterministic unit tests
 python3 -m unittest discover -s tests -v
 ```
+
+### Route Selection by Executable Quotes (`--rank-by executable`)
+
+DexScreener mid-prices and gross spreads are not executable: in one live run all 5 routes the old DexScreener ranking sent to verification (AAPL, GOOGL, PLTR, MU, NVDA) had a negative entry net on real quotes (`-0.10%` to `-0.99%`). Routes are now chosen like this:
+
+1. **Cheap pre-filter (no quote calls).** A `(ticker, token)` route is eligible when the ticker has a live HL xyz perp, the token has at least one pool passing `--min-liq` / `--min-vol` / `--min-side`, and that pool's DexScreener price is within `--sanity-band-pct` of the HL mark.
+2. **Quote every eligible route** (up to `--max-quotes`) on a thread pool (`--quote-workers`), with an 8 s timeout per call, a minimum spacing per host, and exponential backoff (2 s → 30 s) after HTTP 429/5xx. A host in backoff is skipped right away, so the next fallback source answers instead.
+3. **Entry net from executable prices:** `(HL l2Book short VWAP − executable buy price) / buy price − per-market HL taker fee − gas`. DEX fees and price impact are already inside the executable price. Each HL book is fetched once per coin per scan.
+4. **Rank by executable entry net** (then Total Edge). DexScreener only orders routes when the cap bites. Each route records `quoteSource`, `executable`, `fallbackUsed` and `quoteAttempts`; the scan records totals in `quoteStats`.
+
+### Quote Sources and Fallback Order
+
+Every source is free and keyless. Each was checked with a live buy quote for `NVDAx` (Solana), `NVDAon` (Ethereum), `NVDAB` (BSC) and `NVDAc` (Base) on Dec 28, 2026. Sources are tried in order; the first one that returns a quote wins.
+
+| Chain | 1st (primary) | 2nd | 3rd |
+| :--- | :--- | :--- | :--- |
+| Solana | Jupiter Lite `lite-api.jup.ag/swap/v1/quote` | Raydium `transaction-v1.raydium.io/compute/swap-base-in` | LI.FI `li.quest/v1/quote` |
+| Ethereum / Base / BSC | KyberSwap `aggregator-api.kyberswap.com/{chain}/api/v1/routes` | Velora (ParaSwap) `api.paraswap.io/prices` | LI.FI `li.quest/v1/quote` |
+
+- LI.FI's quote already includes its fixed 0.25% fee, so it is the most conservative last resort. It is keyless but tightly rate limited, so it is throttled to 1 request per second.
+- Gas comes from the source when it reports one (KyberSwap `gasUsd`, Velora `gasCostUSD`, LI.FI `gasCosts`); otherwise the chain default is used and the quote is marked `gasEstimated`.
+
+Checked and **not** wired:
+
+| Source | Why |
+| :--- | :--- |
+| Jupiter `api.jup.ag/swap/v1/quote` (no key) | Answered without a key in testing, but Jupiter documents it as the keyed endpoint and it runs on the same routing as Lite, so it would fail together with the primary. |
+| Jupiter `quote-api.jup.ag/v6` | Deprecated by Jupiter, and the connection was refused from the test host. |
+| OpenOcean v3/v4 (`open-api.openocean.finance`) | HTTP 403 (Cloudflare challenge) from the test host for every User-Agent tried. The undocumented legacy `ethapi.openocean.finance/v2` answered, but it has no USD gas figure and no stability promise. |
+| Odos `api.odos.xyz/sor/quote/v2` and `v3` | HTTP 530 (Cloudflare tunnel error) on every call during testing. |
+| 0x `api.0x.org` | HTTP 401: needs an API key. |
+| 1inch `api.1inch.dev` | HTTP 401: needs an API key. |
+| OKX DEX aggregator | HTTP 401: needs `OK-ACCESS-KEY` signed headers. |
+
+### The Non-Executable Rule
+
+If every executable source fails for a token, the route is priced from the DexScreener mid only so it still shows up in the report. It is marked `quoteSource="dexscreener_estimate"`, `executable=false`, `skipReason="NON_EXECUTABLE_QUOTE"`. The executor refuses any route with `executable=false` or `quoteSource="dexscreener_estimate"`, even if its `skipReason` is cleared, so **no paper or live entry can ever open on a non-executable route**.
+
+**HL book fallback:** if `l2Book` fails or comes back one-sided, it is retried once. If it still fails the route gets `skipReason="HL_L2BOOK_UNAVAILABLE"` (or `HL_L2BOOK_THIN` if the book cannot fill 95% of the size) and is never entered.
 
 ### Cost Model
 

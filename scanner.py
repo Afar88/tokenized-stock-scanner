@@ -583,34 +583,113 @@ def print_report(snapshot: dict[str, Any], top_n: int = 18) -> None:
     print("  SPOT/HL PERP = buy discounted spot + 1x short Hyperliquid xyz perp (mind funding APR).\n")
 
 
-def verify_top_spot_hl_routes(
+def build_route_candidates(
     snapshot: dict[str, Any],
-    max_candidates: int = 12,
+    sanity_band_pct: float = 5.0,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """
+    Cheap pre-filter for Spot-buy + HL-short routes (no quote calls).
+
+    A (ticker, token) route is eligible when the ticker has a live HL xyz perp,
+    the token has at least one pool passing the scan's health filters
+    (min liquidity / volume / per-side depth), and the cheapest such pool's
+    DexScreener price sits within a loose `sanity_band_pct` of the HL mark.
+    DexScreener prices are only used here and to order routes if the quote cap
+    bites; ranking uses executable quotes.
+    Returns (eligible, excluded) where excluded rows carry a `reason`.
+    """
+    p = snapshot["params"]
+    hl_by_ticker = snapshot["hyperliquid"]
+    eligible: list[dict[str, Any]] = []
+    excluded: list[dict[str, Any]] = []
+    for t, tinfo in snapshot["tickers"].items():
+        hl_coin = tinfo.get("hyperliquid")
+        hl = hl_by_ticker.get(t)
+        for tok in tinfo["tokens"]:
+            row = {"ticker": t, "symbol": tok["symbol"], "chain": tok["chain"], "hlCoin": hl_coin}
+            if not hl_coin or not hl or float(hl.get("markPx") or 0) <= 0:
+                excluded.append({**row, "reason": "NO_HL_PERP"})
+                continue
+            pools = [
+                pl for pl in tinfo["pools"]
+                if pl["address"].lower() == tok["address"].lower()
+                and pl["chain"] == tok["chain"]
+                and pl["liqUsd"] >= p["minLiqUsd"]
+                and pl["vol24hUsd"] >= p["minVolUsd"]
+                and pl["quoteUsd"] >= p["minSideUsd"]
+                and pl["baseUsd"] >= p["minSideUsd"]
+            ]
+            if not pools:
+                excluded.append({**row, "reason": "NO_HEALTHY_POOL"})
+                continue
+            dex_px = min(float(pl["priceUsd"]) for pl in pools)
+            mark = float(hl["markPx"])
+            dev_pct = (dex_px - mark) / mark * 100.0
+            if abs(dev_pct) > sanity_band_pct:
+                excluded.append({**row, "reason": f"OUTSIDE_SANITY_BAND ({dev_pct:+.2f}% vs HL mark)"})
+                continue
+            eligible.append({
+                **row,
+                "token": tok,
+                "dexPx": dex_px,
+                "hlMark": mark,
+                "dsBasisPct": round((mark - dex_px) / dex_px * 100.0, 3),
+            })
+    return eligible, excluded
+
+
+def _exec_rank_key(r: dict[str, Any]) -> tuple[int, int, float, float]:
+    """Executable + priced first, then entry net desc, then total edge desc."""
+    net = r.get("netEntryPct")
+    edge = r.get("totalEdgePct")
+    return (
+        1 if r.get("executable") else 0,
+        1 if net is not None else 0,
+        float(net) if net is not None else float("-inf"),
+        float(edge) if edge is not None else float("-inf"),
+    )
+
+
+def select_and_quote_routes(
+    snapshot: dict[str, Any],
+    rank_by: str = "executable",
+    max_quotes: int = 60,
+    max_verify: int = 12,
     hold_days: float = 3.0,
     hl_fee_bps: float | None = None,
     min_funding_apr: float = 0.0,
     funding_lookback_days: float = 7.0,
     projector: FundingProjector | None = None,
-) -> list[dict[str, Any]]:
+    sanity_band_pct: float = 5.0,
+    workers: int = 8,
+    quote_route_fn: Any = None,
+    hl_book_cache: Any = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """
-    Stage 1 & 2: Take top Spot-vs-HL candidates from DexScreener scan and verify
-    each with REAL executable aggregator quotes (Jupiter / KyberSwap) + REAL
-    Hyperliquid `l2Book` order-book fill VWAP, then compute Total Edge Score.
+    Stage 1 & 2: select Spot-buy + HL-short routes and price them from
+    executable data.
 
-    Funding is projected from the trailing median of hourly `fundingHistory`
-    (cached per coin per run); the HL taker fee is per market (growth-mode aware)
-    unless `hl_fee_bps` overrides it.
+    rank_by="executable" (default): quote EVERY eligible route (capped at
+    `max_quotes`) through the per-chain fallback chain and rank by executable
+    entry net (buy quote vs HL l2Book short VWAP, minus per-market HL fee and gas).
+    rank_by="dexscreener": legacy mode; order by DexScreener basis + projected
+    carry and quote only the top `max_verify`.
+
+    Returns (routes, stats). Routes priced from a DexScreener estimate are
+    `executable=False` and carry skipReason NON_EXECUTABLE_QUOTE.
     """
-    from quotes import verify_spot_vs_hl_route
+    from quotes import HLBookCache, quote_spot_vs_hl_route
     from signals import score_verified_route
 
+    quote_route_fn = quote_route_fn or quote_spot_vs_hl_route
+    hl_book_cache = hl_book_cache or HLBookCache(retries=1)
     projector = projector or FundingProjector(lookback_days=funding_lookback_days)
     size_usd = float(snapshot["params"]["tradeSizeUsd"])
     hl_by_coin = {info["coin"]: info for info in snapshot["hyperliquid"].values()}
 
-    raw_hl = [o for o in snapshot["opportunities"] if o["type"] == "spot_vs_hl_perp"]
-    coins = sorted({snapshot["tickers"][o["ticker"]]["hyperliquid"] for o in raw_hl
-                    if snapshot["tickers"].get(o["ticker"], {}).get("hyperliquid")})
+    eligible, excluded = build_route_candidates(snapshot, sanity_band_pct=sanity_band_pct)
+
+    coins = sorted({c["hlCoin"] for c in eligible})
     funding_by_coin: dict[str, dict[str, Any]] = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
         futs = {
@@ -620,64 +699,125 @@ def verify_top_spot_hl_routes(
         for c, fut in futs.items():
             funding_by_coin[c] = fut.result()
 
-    def _proj_apr(o: dict[str, Any]) -> float:
-        c = snapshot["tickers"][o["ticker"]].get("hyperliquid")
-        return float((funding_by_coin.get(c) or {}).get("fundingAprPct") or 0.0)
+    def _proj_apr(c: dict[str, Any]) -> float:
+        return float((funding_by_coin.get(c["hlCoin"]) or {}).get("fundingAprPct") or 0.0)
 
-    # Pick unique (ticker, issuer, chain) Spot/HL pairs, ranked by gross spread + projected carry
-    seen: set[tuple[str, str, str]] = set()
-    candidates: list[tuple[str, dict[str, Any], str]] = []
-    raw_hl.sort(key=lambda o: o["grossSpreadPct"] + max(0.0, _proj_apr(o) * 0.01), reverse=True)
+    # Order only matters when the cap bites: most promising DexScreener basis first.
+    eligible.sort(key=lambda c: c["dsBasisPct"] + max(0.0, _proj_apr(c) * 0.01), reverse=True)
+    cap = max(0, int(max_quotes if rank_by == "executable" else max_verify))
+    to_quote = eligible[:cap]
 
-    for o in raw_hl:
-        t = o["ticker"]
-        buy = o["buy"]
-        key = (t, buy["issuer"], buy["chain"])
-        if key in seen:
-            continue
-        tinfo = snapshot["tickers"].get(t)
-        if not tinfo or not tinfo.get("hyperliquid"):
-            continue
-        tok = next(
-            (tk for tk in tinfo["tokens"] if tk["issuer"] == buy["issuer"] and tk["chain"] == buy["chain"]),
-            None,
-        )
-        if not tok:
-            continue
-        seen.add(key)
-        candidates.append((t, tok, tinfo["hyperliquid"]))
-        if len(candidates) >= max_candidates:
-            break
-
-    verified: list[dict[str, Any]] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+    routes: list[dict[str, Any]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(workers))) as ex:
         futs_v = []
-        for t, tok, hl_coin in candidates:
-            finfo = funding_by_coin.get(hl_coin) or projector.project(hl_coin)
-            bps, src = hl_taker_bps_for(hl_by_coin.get(hl_coin), hl_fee_bps)
+        for c in to_quote:
+            finfo = funding_by_coin.get(c["hlCoin"]) or {}
+            bps, src = hl_taker_bps_for(hl_by_coin.get(c["hlCoin"]), hl_fee_bps)
             futs_v.append(ex.submit(
-                verify_spot_vs_hl_route, t, tok, hl_coin, size_usd, bps,
+                quote_route_fn, c["ticker"], c["token"], c["hlCoin"], size_usd, bps,
                 float(finfo.get("fundingAprPct") or 0.0), finfo, src,
+                dex_price_estimate=c["dexPx"], hl_book_cache=hl_book_cache,
             ))
         for fut in concurrent.futures.as_completed(futs_v):
-            res = fut.result()
-            if res:
-                verified.append(score_verified_route(res, hold_days=hold_days, min_funding_apr=min_funding_apr))
+            try:
+                res = fut.result()
+            except Exception as e:  # never let one route kill the scan
+                res = None
+                print(f"[quote] route failed: {type(e).__name__}: {e}", file=sys.stderr)
+            if not res:
+                continue
+            scored = score_verified_route(res, hold_days=hold_days, min_funding_apr=min_funding_apr)
+            if res.get("netEntryPct") is None:
+                scored["totalEdgePct"] = None
+                scored["totalEdgeUsd"] = None
+            routes.append(scored)
 
-    verified.sort(key=lambda r: r["totalEdgePct"], reverse=True)
-    return verified
+    if rank_by == "executable":
+        routes.sort(key=_exec_rank_key, reverse=True)
+    else:
+        routes.sort(key=lambda r: (r.get("totalEdgePct") is not None,
+                                   r.get("totalEdgePct") or 0.0), reverse=True)
+
+    by_chain: dict[str, dict[str, int]] = {}
+    fallbacks: list[dict[str, Any]] = []
+    for r in routes:
+        src = r.get("quoteSource") or "none"
+        by_chain.setdefault(r["chain"], {})
+        by_chain[r["chain"]][src] = by_chain[r["chain"]].get(src, 0) + 1
+        if r.get("fallbackUsed"):
+            fallbacks.append({
+                "ticker": r["ticker"], "symbol": r["symbol"], "chain": r["chain"],
+                "quoteSource": r.get("quoteSource"),
+                "failed": [f"{a['source']} ({a['error']})" for a in r.get("quoteAttempts", []) if not a["ok"]],
+            })
+    stats = {
+        "rankBy": rank_by,
+        "eligible": len(eligible),
+        "excluded": len(excluded),
+        "excludedReasons": _count_reasons(excluded),
+        "quoteCap": cap,
+        "quoted": len(to_quote),
+        "executable": sum(1 for r in routes if r.get("executable")),
+        "nonExecutable": sum(1 for r in routes if not r.get("executable")),
+        "hlBookFailures": sum(1 for r in routes if r.get("skipReason") == "HL_L2BOOK_UNAVAILABLE"),
+        "sourcesByChain": by_chain,
+        "fallbacks": fallbacks,
+    }
+    return routes, stats
 
 
-def print_verified_report(verified: list[dict[str, Any]], hold_days: float) -> None:
+def _count_reasons(rows: list[dict[str, Any]]) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for r in rows:
+        key = r["reason"].split(" ")[0]
+        out[key] = out.get(key, 0) + 1
+    return out
+
+
+def verify_top_spot_hl_routes(
+    snapshot: dict[str, Any],
+    max_candidates: int = 12,
+    hold_days: float = 3.0,
+    hl_fee_bps: float | None = None,
+    min_funding_apr: float = 0.0,
+    funding_lookback_days: float = 7.0,
+    projector: FundingProjector | None = None,
+) -> list[dict[str, Any]]:
+    """Back-compat: legacy DexScreener-ranked selection of the top `max_candidates`."""
+    routes, _ = select_and_quote_routes(
+        snapshot, rank_by="dexscreener", max_verify=max_candidates, hold_days=hold_days,
+        hl_fee_bps=hl_fee_bps, min_funding_apr=min_funding_apr,
+        funding_lookback_days=funding_lookback_days, projector=projector,
+    )
+    return routes
+
+
+def _fmt_pct(v: Any, width: int, digits: int = 3) -> str:
+    return f"{float(v):>+{width - 1}.{digits}f}%" if v is not None else f"{'n/a':>{width}}"
+
+
+def print_verified_report(verified: list[dict[str, Any]], hold_days: float,
+                          stats: dict[str, Any] | None = None) -> None:
+    if stats:
+        print(
+            f"\n--- Route selection (rank-by={stats['rankBy']}) --- eligible={stats['eligible']} "
+            f"excluded={stats['excluded']} {stats['excludedReasons']} | quoted={stats['quoted']}/cap {stats['quoteCap']} "
+            f"| executable={stats['executable']} non-executable={stats['nonExecutable']} "
+            f"| HL book failures={stats['hlBookFailures']}"
+        )
+        for chain, srcs in sorted(stats["sourcesByChain"].items()):
+            print(f"  quote sources {chain:<9}: " + ", ".join(f"{k}={v}" for k, v in srcs.items()))
+        for fb in stats["fallbacks"]:
+            print(f"  fallback: {fb['symbol']} ({fb['chain']}) -> {fb['quoteSource']} after {'; '.join(fb['failed']) or '—'}")
     if not verified:
-        print("\n--- Verified Executable Quotes (Stage 1 & 2): none returned ---")
+        print("\n--- Executable Quotes (Stage 1 & 2): none returned ---")
         return
     from signals import get_market_regime
 
     reg = get_market_regime()
     print(
-        f"\n--- Stage 1 & 2 Verified Executable Quotes "
-        f"(Jupiter/KyberSwap + HL l2Book | regime={reg['regime']} | hold={hold_days:g}d) ---"
+        f"\n--- Stage 1 & 2 Executable Quotes "
+        f"(fallback quote chain + HL l2Book | regime={reg['regime']} | hold={hold_days:g}d) ---"
     )
     print(
         f"{'Ticker':<6} {'DEX Quote':<22} {'HL L2 Short':<19} "
@@ -685,21 +825,24 @@ def print_verified_report(verified: list[dict[str, Any]], hold_days: float) -> N
     )
     print("-" * 150)
     for r in verified:
-        dex_s = f"{r['symbol']} ({r['chain'][:3]}) ${r['buyPx']:.2f}"
-        hl_s = f"{r['hlCoin']} ${r['hlShortVwap']:.2f}"
-        flags = ",".join(r["flags"]) if r["flags"] else "—"
+        bpx = f"${r['buyPx']:.2f}" if r.get("buyPx") else "n/a"
+        dex_s = f"{r['symbol']} ({r['chain'][:3]}) {bpx}"
+        hl_s = f"{r['hlCoin']} ${r['hlShortVwap']:.2f}" if r.get("hlShortVwap") else f"{r['hlCoin']} n/a"
+        flags = ",".join(r["flags"]) if r.get("flags") else "—"
         last = r.get("fundingAprLatestPct")
         last_s = f"{last:>+9.2f}%" if last is not None else f"{'n/a':>10}"
         gate = "PASS" if not r.get("skipReason") else "SKIP"
+        gas_s = f"gas ${r['gasUsd']:.2f}" if r.get("gasUsd") is not None else "gas n/a"
+        skip_s = f" | {r['skipReason']}" if r.get("skipReason") else ""
         print(
             f"{r['ticker']:<6} {dex_s:<22} {hl_s:<19} "
-            f"{r['netEntryPct']:>+9.3f}% {r['fundingAprPct']:>+8.2f}% {last_s} "
-            f"{r.get('hlFeeBps', 0.0):>5.2f}bp {r['totalEdgePct']:>+8.3f}% {gate:<6} "
-            f"{r['buySource']} (gas ${r['gasUsd']:.2f}) | {flags}"
+            f"{_fmt_pct(r.get('netEntryPct'), 10)} {r['fundingAprPct']:>+8.2f}% {last_s} "
+            f"{r.get('hlFeeBps', 0.0):>5.2f}bp {_fmt_pct(r.get('totalEdgePct'), 9)} {gate:<6} "
+            f"{r.get('quoteSource') or 'none'} ({gas_s}){skip_s} | {flags}"
         )
     passed = sum(1 for r in verified if not r.get("skipReason"))
-    print(f"Funding entry gate: {passed}/{len(verified)} verified routes passed "
-          f"(trailing-median APR > {verified[0].get('minFundingApr', 0.0):g}%)")
+    print(f"Entry gates: {passed}/{len(verified)} routes passed "
+          f"(executable quote + HL book + trailing-median APR > {verified[0].get('minFundingApr', 0.0):g}%)")
     print()
 
 
@@ -711,8 +854,14 @@ def main() -> int:
     ap.add_argument("--min-liq", type=float, default=25000.0, help="Min pool liquidity USD (default: 25000)")
     ap.add_argument("--min-vol", type=float, default=500.0, help="Min 24h volume USD (default: 500)")
     ap.add_argument("--min-side", type=float, default=5000.0, help="Min depth on EACH side USD (default: 5000)")
-    ap.add_argument("--verify-quotes", action="store_true", help="Stage 1: verify top Spot/HL routes via Jupiter/KyberSwap + HL l2Book")
-    ap.add_argument("--max-verify", type=int, default=12, help="Max candidate routes to verify with live aggregator quotes (default: 12)")
+    ap.add_argument("--verify-quotes", action="store_true", help="Stage 1: price Spot/HL routes from executable quotes (fallback chain per network) + HL l2Book")
+    ap.add_argument("--rank-by", choices=["executable", "dexscreener"], default="executable",
+                    help="Route selection: 'executable' quotes every eligible route and ranks by executable entry net (default); "
+                         "'dexscreener' ranks by DexScreener basis and quotes only the top --max-verify")
+    ap.add_argument("--max-quotes", type=int, default=60, help="Cap on routes sent for executable quotes in --rank-by executable (default: 60)")
+    ap.add_argument("--max-verify", type=int, default=12, help="Routes to quote in --rank-by dexscreener (default: 12)")
+    ap.add_argument("--quote-workers", type=int, default=8, help="Concurrent quote threads (per-host throttling still applies; default: 8)")
+    ap.add_argument("--sanity-band-pct", type=float, default=5.0, help="Pre-filter: drop routes whose DexScreener price is more than this %% from the HL mark (default: 5)")
     ap.add_argument("--hold-days", type=float, default=3.0, help="Stage 2: target holding horizon in days for funding carry score (default: 3)")
     ap.add_argument("--funding-lookback-days", type=float, default=7.0, help="Trailing window (days) for the median hourly funding projection (default: 7)")
     ap.add_argument("--min-funding-apr", type=float, default=0.0, help="Entry gate: trailing-median funding APR %% must be > this (default: 0.0)")
@@ -760,16 +909,21 @@ def main() -> int:
 
         verified: list[dict[str, Any]] = []
         if do_verify:
-            verified = verify_top_spot_hl_routes(
+            verified, quote_stats = select_and_quote_routes(
                 snap,
-                max_candidates=args.max_verify,
+                rank_by=args.rank_by,
+                max_quotes=args.max_quotes,
+                max_verify=args.max_verify,
                 hold_days=args.hold_days,
                 hl_fee_bps=args.hl_taker_bps,
                 min_funding_apr=args.min_funding_apr,
                 funding_lookback_days=args.funding_lookback_days,
                 projector=projector,
+                sanity_band_pct=args.sanity_band_pct,
+                workers=args.quote_workers,
             )
             snap["verifiedQuotes"] = verified
+            snap["quoteStats"] = quote_stats
             snap["fundingGate"] = {
                 "minFundingApr": args.min_funding_apr,
                 "lookbackDays": args.funding_lookback_days,
@@ -826,7 +980,7 @@ def main() -> int:
         else:
             print_report(snap)
             if do_verify:
-                print_verified_report(verified, args.hold_days)
+                print_verified_report(verified, args.hold_days, snap.get("quoteStats"))
             if paper_report is not None:
                 from paper_trader import print_paper_report
 
