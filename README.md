@@ -64,6 +64,9 @@ python3 scanner.py --json --out snapshot.json
 | `--verify-quotes` | off | Stage 1: verify top Spot/HL routes with **Jupiter Lite**, **KyberSwap**, and **Hyperliquid `l2Book`** |
 | `--max-verify` | `12` | Maximum candidate Spot/HL routes to verify with live aggregator quotes |
 | `--hold-days` | `3` | Stage 2: target holding horizon (days) for funding-carry Total Edge scoring |
+| `--funding-lookback-days` | `7` | Trailing window (days) of hourly HL `fundingHistory` used for the **median** funding projection |
+| `--min-funding-apr` | `0.0` | Entry gate: only enter when the trailing-median funding APR `%` is **strictly greater** than this |
+| `--hl-taker-bps` | auto | Force one HL taker fee (bps) on every xyz market. Default: per market from the HL API (`9` standard, `0.9` growth mode) |
 | `--paper` | off | Stages 1–4: run full paper-trading cycle (implies `--verify-quotes`, dry-run only) |
 | `--paper-report` | off | Print SQLite paper-trading portfolio, margin health, and closed trade stats |
 | `--leverage` | `1.0` | Target HL short leverage (`1.0–5.0`, clamped by per-ticker volatility tier) |
@@ -80,7 +83,7 @@ python3 scanner.py --json --out snapshot.json
 | Stage | Module | What It Does |
 | :--- | :--- | :--- |
 | **Stage 1** | [`quotes.py`](./quotes.py) | Fetches **real executable DEX quotes** (Jupiter Lite on Solana, KyberSwap on Ethereum/Base/BSC with exact on-chain decimals verified in `tokens.json`) and walks **Hyperliquid `l2Book`** bids/asks for true VWAP fill prices. |
-| **Stage 2** | [`signals.py`](./signals.py) | Computes `Total Edge = Entry Net + Expected Funding − Exit Costs`, classifies US open vs after-hours/weekend regimes, flags negative-funding traps (e.g. `SOXL`), and enforces volatility-tier leverage caps (`volatile ≤ 2x`, `standard ≤ 3x`, `bluechip ≤ 5x`). |
+| **Stage 2** | [`signals.py`](./signals.py) + [`hl_info.py`](./hl_info.py) | Computes `Total Edge = Entry Net + Expected Funding − Exit Costs` with funding projected from a **trailing 7-day median** of hourly HL funding, gates entry on median APR `> --min-funding-apr`, classifies US open vs after-hours/weekend regimes, flags negative-funding traps (e.g. `SOXL`), and enforces volatility-tier leverage caps (`volatile ≤ 2x`, `standard ≤ 3x`, `bluechip ≤ 5x`). |
 | **Stage 3** | [`executor.py`](./executor.py) | Two-legged `PRECHECK → SPOT_LEG → CONFIRM → HL_SHORT_LEG → ACTIVE` state machine with automatic **spot rollback** if leg 2 fails, daily loss limits, max position caps, and an explicit live-trading gate (`LIVE_TRADING_ENABLED=1` + custom wallet adapter required). |
 | **Stage 4** | [`margin_guard.py`](./margin_guard.py) + [`paper_trader.py`](./paper_trader.py) | SQLite ledger tracking funding accrual, simulated isolated short liquidation price, `WARN` (`<25%`), `TOP_UP` from idle reserve (`<15%`), `AUTO_TRIM` fallback, liquidation handling, and auto-exit rules. |
 
@@ -97,6 +100,20 @@ python3 scanner.py --paper-report
 # Run offline deterministic unit tests
 python3 -m unittest discover -s tests -v
 ```
+
+### Cost Model
+
+| Item | Value used | Source |
+| :--- | :--- | :--- |
+| HL taker, standard HIP-3 xyz market (tier 0) | **9.0 bps** (`0.090%`) = 2× core `0.045%` | HL fee docs, `deployerFeeScale = 1.0` |
+| HL maker, standard (tier 0, reference only) | `3.0 bps` (`0.030%`) | HL fee docs |
+| HL taker, market in **growth mode** | **0.9 bps** (`0.009%`) | HL fee docs: growth mode cuts all-in fees by 90% |
+| HL fee if per-market data is missing | **9.0 bps** (conservative) | fallback |
+| DEX exit fee estimate | `0.05%` + gas | `signals.py` |
+
+- **Growth mode is auto-detected per asset.** `metaAndAssetCtxs` (and `meta`) with `{"dex": "xyz"}` return `growthMode: "enabled"` and `deployerFeeScale` for each asset. The fee is `4.5 bps × (1 + scale)` (`× 2·scale` above 1), then `× 0.1` in growth mode. On Dec 28, 2026, 24 of the 25 tracked xyz perps reported growth mode (`0.9 bps`); `xyz:MSTR` did not (`9 bps`). The same fee is used on entry (`scanner.py`/`quotes.py`) and exit (`signals.py`, `paper_trader.py`). Use `--hl-taker-bps 9` to price every market at the standard rate.
+- **Funding is projected from a median, not the latest print.** Hourly xyz funding is very noisy (seen from about `-1100%` to `+1050%` APR over three weeks, median about `+5.5%`). Expected carry uses the median of the last `--funding-lookback-days` of `fundingHistory` (`rate × 24 × 365`), fetched once per coin per run. The latest reading is kept as `fundingAprLatestPct` for display only. If history is unavailable the projection is `0` and the route is flagged `FUNDING_HISTORY_UNAVAILABLE` and skipped.
+- **Auto-exit on a funding flip** uses the **last 24h median** (`fundingApr24hMedianPct`, still `≤ -25%` APR), so one spike cannot force an exit. Funding *accrual* in the paper ledger still uses the live hourly rate.
 
 ### Real-World Catch from Live Quote Verification
 During US market hours on Dec 28, 2026, raw DexScreener mid-prices showed phantom positive spreads on `MUon` (`$731.62`), `NVDAon` (`$139.65`), and `GOOGLx` (`$288.16`). Stage 1 executable verification immediately caught that real buy quotes were **$746.29** (KyberSwap `MUon`), **$141.65** (KyberSwap `NVDAon`), and **$290.06** (Jupiter `GOOGLx`)—all *losses* vs Hyperliquid `l2Book` shorts—so the paper trader logged them and refused to open a single losing trade.

@@ -287,7 +287,7 @@ class PaperTrader:
         hl_data: dict[str, dict[str, Any]],
         now: datetime | None = None,
         exit_dex_fee_pct: float = 0.05,
-        hl_exit_fee_pct: float = 0.045,
+        hl_exit_fee_pct: float = 0.09,
     ) -> list[dict[str, Any]]:
         """
         Mark-to-market every open position, accrue hourly HL funding, run the
@@ -306,6 +306,14 @@ class PaperTrader:
             funding_apr = float(hl_info["fundingAprPct"]) if hl_info else float(pos["last_funding_apr"])
             funding_hr = float(hl_info["fundingHr"]) if hl_info else (funding_apr / 100.0 / (24.0 * 365.0))
             cur_spot_px = float(spot_prices.get(pos["address"].lower()) or pos["last_spot_px"])
+            # Exit decisions use the trailing 24h median when available (noise-robust)
+            exit_funding_apr = funding_apr
+            if hl_info and hl_info.get("fundingApr24hMedianPct") is not None:
+                exit_funding_apr = float(hl_info["fundingApr24hMedianPct"])
+            # Per-market HL taker fee (growth-mode aware) when the scan supplied it
+            pos_hl_exit_fee_pct = hl_exit_fee_pct
+            if hl_info and hl_info.get("hlTakerBps") is not None:
+                pos_hl_exit_fee_pct = float(hl_info["hlTakerBps"]) / 100.0
 
             last_dt = _parse_iso(pos["last_updated_at"])
             opened_dt = _parse_iso(pos["opened_at"])
@@ -388,7 +396,7 @@ class PaperTrader:
             spot_pnl = (cur_spot_px - float(pos["entry_spot_px"])) * qty
             perp_pnl = (float(pos["entry_hl_px"]) - cur_hl_px) * qty
             entry_costs = float(pos["entry_gas_usd"]) + float(pos["entry_hl_fee_usd"])
-            est_exit_costs = (size_usd * (exit_dex_fee_pct + hl_exit_fee_pct) / 100.0) + float(pos["entry_gas_usd"])
+            est_exit_costs = (size_usd * (exit_dex_fee_pct + pos_hl_exit_fee_pct) / 100.0) + float(pos["entry_gas_usd"])
             net_pnl = spot_pnl + perp_pnl + new_funding - entry_costs - est_exit_costs
             net_pnl_pct = (net_pnl / size_usd * 100.0) if size_usd > 0 else 0.0
 
@@ -397,7 +405,7 @@ class PaperTrader:
                 entry_hl_px=float(pos["entry_hl_px"]),
                 cur_spot_px=cur_spot_px,
                 cur_hl_px=cur_hl_px,
-                funding_apr_pct=funding_apr,
+                funding_apr_pct=exit_funding_apr,
                 hours_held=hours_held,
                 est_roundtrip_pnl_pct=net_pnl_pct,
             )

@@ -368,13 +368,20 @@ def verify_spot_vs_hl_route(
     token_entry: dict[str, Any],
     hl_coin: str,
     size_usd: float,
-    hl_fee_bps: float = 4.5,
+    hl_fee_bps: float = 9.0,
     funding_apr_pct: float = 0.0,
+    funding_info: dict[str, Any] | None = None,
+    hl_fee_source: str = "default",
 ) -> dict[str, Any] | None:
     """
     Fully verify a Spot-Buy + Hyperliquid-Short-Hedge route using:
       1) Real executable DEX aggregator quote (Jupiter or KyberSwap)
       2) Real Hyperliquid `l2Book` VWAP short fill price
+
+    `hl_fee_bps` is the per-market HL taker fee (9 bps standard xyz, 0.9 bps in
+    growth mode; see hl_info.select_hl_taker_bps). `funding_info` is the
+    trailing-median projection from hl_info.FundingProjector; when absent,
+    `funding_apr_pct` is used as the projection.
     """
     dex_q = fetch_dex_buy_quote(
         chain=token_entry["chain"],
@@ -420,8 +427,11 @@ def verify_spot_vs_hl_route(
         "hlSlippageBps": hl_fill["slippageBps"],
         "hlLevelsUsed": hl_fill["levelsUsed"],
         "hlFeeUsd": round(size_usd * hl_fee_pct / 100.0, 4),
-        "hlFeePct": round(hl_fee_pct, 3),
+        "hlFeePct": round(hl_fee_pct, 4),
+        "hlFeeBps": round(hl_fee_bps, 4),
+        "hlFeeSource": hl_fee_source,
         "fundingAprPct": round(funding_apr_pct, 2),
+        **(funding_info or {}),
         "grossSpreadPct": round(gross_pct, 3),
         "totalCostPct": round(total_cost_pct, 3),
         "netEntryPct": round(net_entry_pct, 3),

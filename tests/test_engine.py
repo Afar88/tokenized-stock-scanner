@@ -62,7 +62,7 @@ class TestStage2Signals(unittest.TestCase):
         }
         scored = score_verified_route(route, hold_days=3.0)
         self.assertIn("NEGATIVE_FUNDING_TRAP", scored["flags"])
-        self.assertEqual(scored["skipReason"], "NEGATIVE_FUNDING_TRAP")
+        self.assertEqual(scored["skipReason"], "FUNDING_BELOW_MIN")
         self.assertLess(scored["totalEdgePct"], 0.0)
 
     def test_exit_signal_convergence(self):

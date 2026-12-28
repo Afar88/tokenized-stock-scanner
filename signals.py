@@ -4,7 +4,7 @@ Stage 2 — Total Expected Edge Scoring, Volatility Tiers & Market Regime Engine
 
 Scores Spot + Hyperliquid Short routes beyond raw entry spread:
   Total Edge = Entry Net Spread (%)
-             + Expected Funding over hold horizon (%)
+             + Expected Funding over hold horizon (%, from trailing-median APR)
              - Estimated Exit Cost (%)
 
 Also defines per-ticker volatility tiers & safe leverage caps (1x–5x) and
@@ -18,6 +18,9 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 ET = ZoneInfo("America/New_York")
+
+# Conservative per-side HL taker fee (standard HIP-3 xyz market, tier 0): 9 bps
+DEFAULT_HL_TAKER_PCT = 0.09
 
 # Leverage safety caps by volatility tier (used by Executor & Margin Guard)
 VOLATILITY_TIERS: dict[str, dict[str, Any]] = {
@@ -79,18 +82,32 @@ def score_verified_route(
     route: dict[str, Any],
     hold_days: float = 3.0,
     est_exit_dex_fee_pct: float = 0.05,
-    hl_exit_fee_pct: float = 0.045,
+    hl_exit_fee_pct: float | None = None,
+    min_funding_apr: float = 0.0,
     negative_funding_cutoff_apr: float = -20.0,
     now_utc: datetime | None = None,
 ) -> dict[str, Any]:
     """
     Compute Total Expected Edge Score combining:
       - Verified entry net spread (%)
-      - Expected Hyperliquid funding carry over `hold_days`
+      - Expected Hyperliquid funding carry over `hold_days`, projected from the
+        trailing-median funding APR (`fundingAprPct`), NOT a single hourly print
       - Estimated exit costs (DEX swap + gas + HL taker fee)
+
+    Entry gate: the route is skipped unless the trailing-median funding APR is
+    strictly greater than `min_funding_apr`. If funding history was unavailable
+    (`fundingHistoryOk` is False) the projection is treated as 0 and flagged.
+
+    `hl_exit_fee_pct` defaults to the route's own per-market HL taker fee
+    (`hlFeePct`, set at entry), falling back to the conservative 0.09%.
     """
-    funding_apr = float(route.get("fundingAprPct") or 0.0)
+    history_ok = route.get("fundingHistoryOk", True) is not False
+    funding_apr = float(route.get("fundingAprPct") or 0.0) if history_ok else 0.0
     expected_funding_pct = funding_apr * (hold_days / 365.0)
+
+    if hl_exit_fee_pct is None:
+        hl_fee_raw = route.get("hlFeePct")
+        hl_exit_fee_pct = float(hl_fee_raw) if hl_fee_raw is not None else DEFAULT_HL_TAKER_PCT
     est_exit_cost_pct = est_exit_dex_fee_pct + hl_exit_fee_pct + float(route.get("gasPct") or 0.0)
 
     entry_net = float(route.get("netEntryPct") or 0.0)
@@ -100,22 +117,31 @@ def score_verified_route(
     regime = get_market_regime(now_utc)
     tier, max_lev = get_volatility_tier(route["ticker"])
 
+    skip_reason = funding_entry_gate(funding_apr, history_ok, min_funding_apr)
+
     flags: list[str] = []
-    if funding_apr <= negative_funding_cutoff_apr:
+    if not history_ok:
+        flags.append("FUNDING_HISTORY_UNAVAILABLE")
+    elif funding_apr <= negative_funding_cutoff_apr:
         flags.append("NEGATIVE_FUNDING_TRAP")
     elif funding_apr >= 10.0:
         flags.append("HIGH_POSITIVE_CARRY")
+    if skip_reason == "FUNDING_BELOW_MIN":
+        flags.append("FUNDING_BELOW_MIN")
     if regime["isWeekendOrAfterHours"] and route["grossSpreadPct"] >= 0.40:
         flags.append("OFF_HOURS_DISLOCATION")
-    if entry_net > 0 and total_edge_pct > 0:
+    if entry_net > 0 and total_edge_pct > 0 and skip_reason is None:
         flags.append("ACTIONABLE_EDGE")
     elif entry_net > 0 and total_edge_pct <= 0:
         flags.append("THIN_AFTER_EXIT")
 
     return {
         **route,
+        "fundingAprPct": round(funding_apr, 2),
         "holdDays": hold_days,
+        "minFundingApr": min_funding_apr,
         "expectedFundingPct": round(expected_funding_pct, 3),
+        "hlExitFeePct": round(hl_exit_fee_pct, 4),
         "estExitCostPct": round(est_exit_cost_pct, 3),
         "totalEdgePct": round(total_edge_pct, 3),
         "totalEdgeUsd": round(total_edge_usd, 2),
@@ -123,12 +149,21 @@ def score_verified_route(
         "volatilityTier": tier,
         "maxSafeLeverage": max_lev,
         "flags": flags,
-        "skipReason": (
-            "NEGATIVE_FUNDING_TRAP"
-            if funding_apr <= negative_funding_cutoff_apr
-            else None
-        ),
+        "skipReason": skip_reason,
     }
+
+
+def funding_entry_gate(
+    median_funding_apr: float,
+    history_ok: bool = True,
+    min_funding_apr: float = 0.0,
+) -> str | None:
+    """Return a skip reason, or None when entry is allowed (median APR > min)."""
+    if not history_ok:
+        return "FUNDING_HISTORY_UNAVAILABLE"
+    if not (float(median_funding_apr) > float(min_funding_apr)):
+        return "FUNDING_BELOW_MIN"
+    return None
 
 
 def evaluate_exit_signal(
@@ -144,7 +179,12 @@ def evaluate_exit_signal(
     max_hold_hours: float = 168.0,
     est_roundtrip_pnl_pct: float | None = None,
 ) -> tuple[bool, str | None]:
-    """Decide whether an open Spot + HL Short position should exit."""
+    """
+    Decide whether an open Spot + HL Short position should exit.
+
+    `funding_apr_pct` should be a short trailing median (callers pass the last
+    24h median of hourly funding) so one noisy hourly print cannot force an exit.
+    """
     if cur_spot_px <= 0 or cur_hl_px <= 0:
         return False, None
 
