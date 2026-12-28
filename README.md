@@ -179,6 +179,8 @@ Runs never overlap (`concurrency: paper-trade`) and each is capped at 12 minutes
 
 **Where the results live:** the [`paper-data`](https://github.com/Afar88/tokenized-stock-scanner/tree/paper-data) branch, starting with [`reports/latest.md`](https://github.com/Afar88/tokenized-stock-scanner/blob/paper-data/reports/latest.md). Download `paper_trades.db` from that branch and run `python3 scanner.py --paper-report --db paper_trades.db` for the full ledger view.
 
+**Permanent log:** every hour the reports are copied to [Afar88/tokenized-stock-paper-log](https://github.com/Afar88/tokenized-stock-paper-log) (see its `SUMMARY.md`), so the history is kept even though `paper-data` only holds the latest state.
+
 - `paper-data` is a **snapshot, not a history**: each run replaces the branch with one fresh commit, so the repo does not grow by a new database copy every 15 minutes. The per-run history is the daily report files.
 - To keep the database small, skipped signals (routes that did not qualify) are kept for 24 hours; opened trades, positions and ledger events are kept forever. Routine `REJECTED` lines in `events.jsonl` are capped at the latest 1,500. Raw scan snapshots are not stored.
 - If someone else updates `paper-data` while a run is in flight, the run does not overwrite it: it keeps the newer data, adds its report row marked "ledger not saved (push conflict)", and retries the push.
