@@ -241,6 +241,37 @@ def walk_l2_book(
     }
 
 
+def walk_l2_book_qty(levels: list[dict[str, Any]], qty: float) -> dict[str, Any]:
+    """
+    Walk one side of an L2 book for a base-asset quantity (e.g. covering a short
+    of `qty` shares on the asks). Returns VWAP, filled/unfilled qty, USD cost.
+    """
+    if not levels or qty <= 0:
+        return {"vwap": 0.0, "bestPx": 0.0, "qty": 0.0, "filledUsd": 0.0,
+                "unfilledQty": max(0.0, qty), "slippageBps": 0.0, "levelsUsed": 0}
+    best_px = float(levels[0]["px"])
+    remaining = float(qty)
+    got = usd = 0.0
+    used = 0
+    for lvl in levels:
+        px, sz = float(lvl["px"]), float(lvl["sz"])
+        if px <= 0 or sz <= 0:
+            continue
+        used += 1
+        take = min(sz, remaining)
+        got += take
+        usd += take * px
+        remaining -= take
+        if remaining <= 1e-12:
+            remaining = 0.0
+            break
+    vwap = usd / got if got > 0 else 0.0
+    slip = (abs(vwap - best_px) / best_px * 10_000.0) if (best_px > 0 and vwap > 0) else 0.0
+    return {"vwap": round(vwap, 6), "bestPx": round(best_px, 6), "qty": round(got, 8),
+            "filledUsd": round(usd, 2), "unfilledQty": round(remaining, 8),
+            "slippageBps": round(slip, 2), "levelsUsed": used}
+
+
 def fetch_hl_l2_book(
     coin: str,
     retries: int = 1,
@@ -532,10 +563,65 @@ def fetch_dex_buy_quote(chain: str, token_address: str, token_decimals: int | No
 
 
 def fetch_dex_sell_quote(chain: str, token_address: str, token_decimals: int | None,
-                         qty: float) -> dict[str, Any] | None:
-    """Executable SELL quote (token -> stable) with per-chain fallback."""
-    q, _ = fetch_quote_with_fallback(chain, token_address, token_decimals, "sell", qty=qty)
+                         qty: float, prefer_source: str | None = None) -> dict[str, Any] | None:
+    """
+    Executable SELL quote (token -> stable) with per-chain fallback. `qty` is the
+    RAW token amount. `prefer_source` (the aggregator the position was bought
+    through) is tried first so the exit is priced on the same route family.
+    """
+    order = list(QUOTE_SOURCE_ORDER.get(chain, []))
+    if prefer_source in order:
+        order.remove(prefer_source)
+        order.insert(0, prefer_source)
+    sources = [(n, SOURCES[n]) for n in order if n in SOURCES]
+    q, _ = fetch_quote_with_fallback(chain, token_address, token_decimals, "sell", qty=qty,
+                                     sources=sources or None)
     return q
+
+
+def quote_position_exit(
+    position: dict[str, Any],
+    book: dict[str, Any] | None,
+    multiplier: float | None = None,
+    sell_quote_fn: Callable[..., dict[str, Any] | None] | None = None,
+) -> dict[str, Any] | None:
+    """
+    Executable exit quote for one open paper position:
+      - spot leg: sell the RAW token qty through the aggregator it was bought on
+        (fallbacks after), so price impact is charged on the way out too;
+      - perp leg: cover the short (share qty) by walking the HL l2Book ASKS.
+    Returns None when either leg cannot be priced (the caller treats the
+    position as STALE and freezes exits and funding accrual).
+    """
+    sell_fn = sell_quote_fn or fetch_dex_sell_quote
+    mult = float(multiplier or position.get("multiplier") or 1.0)
+    raw_qty = float(position.get("raw_qty") or 0.0) or (float(position["qty"]) / mult)
+    share_qty = float(position["qty"])
+    try:
+        sq = sell_fn(position["chain"], position["address"], position.get("decimals"), raw_qty,
+                     prefer_source=position.get("quote_source"))
+    except TypeError:  # simple fakes without prefer_source
+        sq = sell_fn(position["chain"], position["address"], position.get("decimals"), raw_qty)
+    except Exception:
+        sq = None
+    if not sq or float(sq.get("sizeUsd") or 0) <= 0 or not book or not book.get("asks"):
+        return None
+    cover = walk_l2_book_qty(book["asks"], share_qty)
+    if cover["vwap"] <= 0 or cover["unfilledQty"] > share_qty * 0.05:
+        return None
+    sell_usd = float(sq["sizeUsd"])
+    return {
+        "spotSellUsd": round(sell_usd, 4),
+        "spotSellPxRaw": float(sq["effectivePx"]),
+        "spotSellPx": round(float(sq["effectivePx"]) / mult, 6),   # per share
+        "spotGasUsd": float(sq.get("gasUsd") or 0.0),
+        "spotSource": sq.get("quoteSource"),
+        "spotImpactPct": sq.get("priceImpactPct"),
+        "hlCoverPx": cover["vwap"],
+        "hlCoverSlippageBps": cover["slippageBps"],
+        "multiplier": mult,
+        "rawQty": raw_qty,
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -553,11 +639,21 @@ def quote_spot_vs_hl_route(
     dex_price_estimate: float | None = None,
     hl_book_cache: HLBookCache | None = None,
     buy_quote_fn: Callable[..., tuple[dict[str, Any] | None, list[dict[str, Any]]]] | None = None,
+    multiplier_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     Price a Spot-Buy + Hyperliquid-Short route from executable data:
       1) Executable buy quote, primary then fallbacks (see QUOTE_SOURCE_ORDER)
       2) Hyperliquid `l2Book` VWAP short fill (retried once)
+
+    Share multiplier: aggregators price RAW tokens, the perp is per SHARE. With
+    `multiplier_info={"multiplier": m, ...}` the route carries
+      buyPxRaw = raw aggregator price, buyPx = buyPxRaw / m (per share),
+      rawQty = raw tokens bought,  qty = rawQty * m (shares = hedge size),
+    and the gross spread is computed per share. When `multiplier_info` is given
+    but its multiplier is unknown the route is priced at m=1 for display and
+    blocked with MULTIPLIER_UNKNOWN. Without `multiplier_info` (legacy callers)
+    m=1 is assumed silently.
 
     Always returns a route dict. Non-enterable routes carry `skipReason`:
       - NON_EXECUTABLE_QUOTE: every executable source failed; priced from the
@@ -589,13 +685,25 @@ def quote_spot_vs_hl_route(
     }
     skip: str | None = None
 
+    mult = 1.0
+    if multiplier_info is not None:
+        m = multiplier_info.get("multiplier")
+        if m and float(m) > 0:
+            mult = float(m)
+        base["multiplierFlags"] = list(multiplier_info.get("flags") or [])
+        base["multiplierSource"] = multiplier_info.get("source")
+    base["multiplier"] = round(mult, 12)
+
     if dex_q and dex_q.get("effectivePx", 0) > 0:
         base.update({
             "quoteSource": dex_q["quoteSource"],
             "executable": True,
             "fallbackUsed": bool(dex_q.get("fallbackUsed")),
-            "qty": dex_q["qty"],
-            "buyPx": round(dex_q["effectivePx"], 4),
+            "rawQty": dex_q["qty"],
+            "qty": round(float(dex_q["qty"]) * mult, 8),
+            "buyPxRaw": round(dex_q["effectivePx"], 6),
+            "buyPx": round(dex_q["effectivePx"] / mult, 4),
+            "priceImpactPct": dex_q.get("priceImpactPct"),
             "buySource": dex_q["quoteSource"],
             "buyRoute": dex_q["route"],
             "gasUsd": round(dex_q["gasUsd"], 4),
@@ -606,8 +714,10 @@ def quote_spot_vs_hl_route(
             "quoteSource": DEXSCREENER_ESTIMATE,
             "executable": False,
             "fallbackUsed": True,
-            "qty": round(size_usd / dex_price_estimate, 8),
-            "buyPx": round(dex_price_estimate, 4),
+            "rawQty": round(size_usd / dex_price_estimate, 8),
+            "qty": round(size_usd / dex_price_estimate * mult, 8),
+            "buyPxRaw": round(dex_price_estimate, 6),
+            "buyPx": round(dex_price_estimate / mult, 4),
             "buySource": DEXSCREENER_ESTIMATE,
             "buyRoute": "dexscreener mid (not executable)",
             "gasUsd": gas,
@@ -655,6 +765,9 @@ def quote_spot_vs_hl_route(
     else:
         base.update({"gasPct": None, "grossSpreadPct": None, "totalCostPct": None,
                      "netEntryPct": None, "netEntryUsd": None})
+
+    if multiplier_info is not None and not multiplier_info.get("multiplier"):
+        skip = skip or "MULTIPLIER_UNKNOWN"
 
     base["verified"] = base["executable"] and skip is None
     base["skipReason"] = skip
