@@ -7,8 +7,18 @@ liquidation, and recommends/applies automatic protection actions:
   - HEALTHY  (dist >= 25%) : no action
   - WARN     (15% <= dist < 25%) : log warning
   - CRITICAL (0% < dist < 15%) : auto top-up from idle USDC reserve if
-                                  available, otherwise auto-trim both legs
-                                  proportionally
+                                  available, otherwise auto-trim both legs.
+                                  The caller trims NOTIONAL only and keeps the
+                                  full collateral on the remaining short (that
+                                  is what moves the liquidation price away),
+                                  books the trimmed slice and applies a
+                                  cooldown (paper_trader.update_open_positions).
+
+Maintenance margin: Hyperliquid MM = half the initial margin at the asset's max
+leverage, i.e. mmr = 0.5 / maxLeverage (hl_info.maint_margin_rate_for); pass
+it as `maint_margin_rate`. The 2.5% default below is the 20x-max case and is
+only kept for back-compat; the paper flow uses the per-asset rate or the
+conservative 5% when maxLeverage is unknown.
   - LIQUIDATED (dist <= 0%) : close simulated short at liquidation price
                               (spot leg remains on-chain for exit/unhedged log)
 """

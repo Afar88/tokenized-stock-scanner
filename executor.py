@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Protocol
 
-from signals import clamp_leverage
+from signals import clamp_leverage, get_volatility_tier
 
 
 @dataclass
@@ -35,6 +35,14 @@ class ExecutionLimits:
     min_net_entry_pct: float = 0.15
     min_total_edge_pct: float = 0.0
     requested_leverage: float = 1.0
+    # Per-tier caps that override the long-run tier caps (e.g. the interim
+    # {"volatile": 1, "standard": 2, "bluechip": 3}); None keeps signals.VOLATILITY_TIERS.
+    leverage_caps: dict[str, float] | None = None
+    # One open position per (ticker, token address)
+    one_position_per_route: bool = True
+    # Open notional on a token (existing + this fill) must stay within this %
+    # of its healthy-pool liquidity (signal["poolLiqUsd"]); None disables.
+    max_pool_share_pct: float | None = None
 
 
 @dataclass
@@ -177,7 +185,39 @@ class DualVenueExecutor:
                 False,
             )
 
+        addr = str(signal.get("address") or "").lower()
+        if lim.one_position_per_route and addr and any(
+            p["ticker"] == signal["ticker"] and str(p.get("address") or "").lower() == addr for p in open_positions
+        ):
+            return False, f"ROUTE_ALREADY_OPEN ({signal.get('symbol')})", 1.0, signal.get("volatilityTier", "standard"), False
+
+        pool_liq = float(signal.get("poolLiqUsd") or 0.0)
+        if lim.max_pool_share_pct is not None and pool_liq > 0:
+            on_token = sum(float(p["size_usd"]) for p in open_positions if str(p.get("address") or "").lower() == addr)
+            cap_usd = pool_liq * lim.max_pool_share_pct / 100.0
+            if on_token + float(signal["sizeUsd"]) > cap_usd:
+                return (False, f"POOL_DEPTH (${on_token + float(signal['sizeUsd']):.0f} > {lim.max_pool_share_pct:g}% "
+                        f"of ${pool_liq:,.0f} pool liquidity)", 1.0, signal.get("volatilityTier", "standard"), False)
+
         eff_lev, tier, clamped = clamp_leverage(signal["ticker"], lim.requested_leverage)
+        if lim.leverage_caps:
+            tier = get_volatility_tier(signal["ticker"])[0]
+            cap = float(lim.leverage_caps.get(tier, eff_lev))
+            req = max(1.0, float(lim.requested_leverage))
+            eff_lev, clamped = (cap, True) if req > cap else (req, False)
+        regime_cap = signal.get("regimeLeverageCap")
+        if regime_cap is not None and eff_lev > float(regime_cap):
+            eff_lev, clamped = max(1.0, float(regime_cap)), True
+
+        min_liq = signal.get("minLiqDistPct")
+        if min_liq is not None:
+            from risk_rules import liq_distance_pct_at
+            from hl_info import CONSERVATIVE_MAINT_MARGIN_RATE
+            mmr = float(signal.get("maintMarginRate") or CONSERVATIVE_MAINT_MARGIN_RATE)
+            dist = liq_distance_pct_at(eff_lev, mmr)
+            if dist <= float(min_liq):
+                return (False, f"LIQ_DIST_BELOW_DISCOVERY_BOUND ({dist:.1f}% <= {float(min_liq):.1f}% at {eff_lev:g}x)",
+                        eff_lev, tier, clamped)
         return True, "OK", eff_lev, tier, clamped
 
     def execute_pair(

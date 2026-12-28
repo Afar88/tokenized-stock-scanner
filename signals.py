@@ -57,8 +57,32 @@ def clamp_leverage(ticker: str, requested_leverage: float) -> tuple[float, str, 
     return req, tier, False
 
 
-def get_market_regime(now_utc: datetime | None = None) -> dict[str, Any]:
-    """Classify current US regular equity hours (Mon–Fri 09:30–16:00 ET)."""
+def get_market_regime(now_utc: datetime | None = None, session: dict[str, Any] | None = None) -> dict[str, Any]:
+    """
+    Classify current US regular equity hours (Mon–Fri 09:30–16:00 ET).
+
+    With `session` (risk_rules.session_state(), built from Robinhood XNYS hours)
+    holidays and early closes are honoured and the trade.xyz session
+    (regular / extended_overnight / internal) is reported as `xyzSession`.
+    """
+    if session is not None and session.get("calendarOk"):
+        now_et = (now_utc or datetime.now(timezone.utc)).astimezone(ET)
+        is_open = session.get("session") == "regular"
+        if now_et.weekday() >= 5:
+            regime = "weekend"
+        elif session.get("isHoliday"):
+            regime = "holiday"
+        elif is_open:
+            regime = "us_market_open"
+        else:
+            regime = "after_hours"
+        return {
+            "regime": regime,
+            "isUsOpen": is_open,
+            "isWeekendOrAfterHours": not is_open,
+            "xyzSession": session.get("session"),
+            "etTime": now_et.strftime("%Y-%m-%d %H:%M %Z"),
+        }
     now = (now_utc or datetime.now(timezone.utc)).astimezone(ET)
     weekday = now.weekday()  # 0=Mon, 6=Sun
     mins = now.hour * 60 + now.minute
@@ -86,6 +110,7 @@ def score_verified_route(
     min_funding_apr: float = 0.0,
     negative_funding_cutoff_apr: float = -20.0,
     now_utc: datetime | None = None,
+    session: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     Compute Total Expected Edge Score combining:
@@ -114,7 +139,7 @@ def score_verified_route(
     total_edge_pct = entry_net + expected_funding_pct - est_exit_cost_pct
     total_edge_usd = float(route["sizeUsd"]) * total_edge_pct / 100.0
 
-    regime = get_market_regime(now_utc)
+    regime = get_market_regime(now_utc, session)
     tier, max_lev = get_volatility_tier(route["ticker"])
 
     funding_skip = funding_entry_gate(funding_apr, history_ok, min_funding_apr)
