@@ -201,6 +201,7 @@ def project_funding(
     lookback_days: float = 7.0,
     short_window_hours: float = 24.0,
     latest_apr_pct: float | None = None,
+    mid_window_hours: float = 72.0,
 ) -> dict[str, Any]:
     """
     Turn fundingHistory rows into a projection dict:
@@ -212,6 +213,8 @@ def project_funding(
       fundingProjectionBasis    - which of median / trimmed_mean was used
       fundingApr24hMedianPct    - trailing median over the short window (exit signal)
       fundingApr24hTrimmedMeanPct - trimmed mean over the short window (exit signal)
+      fundingApr3dMedianPct / fundingApr3dTrimmedMeanPct - same over the mid window
+                                  (carry mode: entry confirmation and the slow exit)
       fundingAprLatestPct       - most recent reading (display only)
       fundingHistoryOk          - False when no usable history (projection forced to 0)
     """
@@ -226,6 +229,8 @@ def project_funding(
     pts.sort()
     lb = [rate for t, rate in pts if lb_start <= t <= now_ms]
     sw = [rate for t, rate in pts if sw_start <= t <= now_ms]
+    mw_start = now_ms - int(mid_window_hours * 3_600_000)
+    mw = [rate for t, rate in pts if mw_start <= t <= now_ms]
 
     med = median_funding_apr_pct(lb)
     mean = mean_funding_apr_pct(lb)
@@ -250,6 +255,8 @@ def project_funding(
         "fundingProjectionBasis": basis if ok else "none",
         "fundingApr24hMedianPct": round(med_short, 2) if med_short is not None else None,
         "fundingApr24hTrimmedMeanPct": _r(tmean_short),
+        "fundingApr3dMedianPct": _r(median_funding_apr_pct(mw)),
+        "fundingApr3dTrimmedMeanPct": _r(trimmed_mean_funding_apr_pct(mw)),
         "fundingAprLatestPct": round(latest, 2) if latest is not None else None,
         "fundingLookbackDays": lookback_days,
         "fundingSamples": len(lb),
@@ -281,7 +288,7 @@ class FundingProjector:
         with self._lock:
             if coin in self._cache:
                 return self._cache[coin]
-        span_days = max(self.lookback_days, self.short_window_hours / 24.0)
+        span_days = max(self.lookback_days, self.short_window_hours / 24.0, 3.0)
         start = self.now_ms() - int(span_days * 86_400_000)
         try:
             rows: list[dict[str, Any]] | None = fetch_funding_history(coin, start, post=self._post)

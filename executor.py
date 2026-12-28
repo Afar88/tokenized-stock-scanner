@@ -40,6 +40,8 @@ class ExecutionLimits:
     leverage_caps: dict[str, float] | None = None
     # One open position per (ticker, token address)
     one_position_per_route: bool = True
+    # Carry mode: at most one open position per HL perp (no stacking shorts on one coin)
+    one_position_per_coin: bool = False
     # Open notional on a token (existing + this fill) must stay within this %
     # of its healthy-pool liquidity (signal["poolLiqUsd"]); None disables.
     max_pool_share_pct: float | None = None
@@ -190,6 +192,11 @@ class DualVenueExecutor:
             p["ticker"] == signal["ticker"] and str(p.get("address") or "").lower() == addr for p in open_positions
         ):
             return False, f"ROUTE_ALREADY_OPEN ({signal.get('symbol')})", 1.0, signal.get("volatilityTier", "standard"), False
+
+        if lim.one_position_per_coin and signal.get("hlCoin") and any(
+            p.get("hl_coin") == signal["hlCoin"] for p in open_positions
+        ):
+            return False, f"COIN_ALREADY_OPEN ({signal['hlCoin']})", 1.0, signal.get("volatilityTier", "standard"), False
 
         pool_liq = float(signal.get("poolLiqUsd") or 0.0)
         if lim.max_pool_share_pct is not None and pool_liq > 0:

@@ -145,7 +145,56 @@ def scan_summary(snap: dict) -> dict:
         "multipliers": snap.get("multipliers") or {},
         "multiplierChanges": snap.get("multiplierChanges") or {},
         "positionActions": snap.get("positionActions") or [],
+        "carryPlan": snap.get("carryPlan"),
+        "carryTop": sorted((r for r in verified if r.get("carryScoreApr") is not None),
+                           key=lambda r: float(r["carryScoreApr"]), reverse=True)[:8],
+        "strategy": "carry" if snap.get("carryPlan") is not None else "gap",
     }
+
+
+DAILY_COLUMNS = ["Time (UTC)", "Status", "Mode", "Routes quoted", "Best executable net", "Best route", "Opened", "Closed",
+                 "Open positions", "Funding", "Fees", "Spot PnL", "Short PnL", "Net PnL", "APR on capital",
+                 "Unrealized PnL", "Realized PnL", "Note"]
+DAILY_ALIGN = [":---", ":---", ":---", "---:", "---:", ":---", "---:", "---:", "---:", "---:", "---:", "---:", "---:",
+               "---:", "---:", "---:", "---:", ":---"]
+
+
+def _cells(line: str) -> list[str]:
+    return [c.strip() for c in line.strip().strip("|").split("|")]
+
+
+def ensure_daily_file(daily: Path, day: str) -> None:
+    """Create the day's run table, or convert an older one (different columns) in place, keeping every row."""
+    header = "| " + " | ".join(DAILY_COLUMNS) + " |"
+    sep = "| " + " | ".join(DAILY_ALIGN) + " |"
+    title = f"# Paper trading runs, {day} (UTC)\n\n"
+    if not daily.exists():
+        daily.write_text(title + header + "\n" + sep + "\n", encoding="utf-8")
+        return
+    lines = daily.read_text(encoding="utf-8").splitlines()
+    if header in lines and sum(1 for ln in lines if ln.startswith("| Time")) == 1:
+        return
+    rows: list[str] = []
+    cols: list[str] | None = None
+    for i, ln in enumerate(lines):
+        st = ln.strip()
+        if not st.startswith("|"):
+            continue
+        c = _cells(st)
+        if c and c[0].lower().startswith("time"):
+            cols = c
+            continue
+        if c and set(c[0]) <= set(":- ") and c[0]:
+            continue
+        if cols:
+            m = {cols[j]: (c[j] if j < len(c) else "") for j in range(len(cols))}
+            rows.append("| " + " | ".join(m.get(k, "gap" if k == "Mode" else "n/a") for k in DAILY_COLUMNS) + " |")
+    rows = list(dict.fromkeys(rows))
+    daily.write_text(title + header + "\n" + sep + "\n" + "".join(r + "\n" for r in rows), encoding="utf-8")
+
+
+def _apr_txt(v: float | None) -> str:
+    return "n/a" if v is None else f"{v:+.2f}%"
 
 
 def route_label(r: dict) -> str:
@@ -168,19 +217,25 @@ def write_reports(data: Path, run_start: datetime, ok: bool, err: str, dur: floa
     closed = len(led["closedThisRun"]) if led else 0
     upnl = led["totalUnrealizedPnlUsd"] if led else None
     rpnl = led["totalRealizedPnlUsd"] if led else None
+    mode = (scan or {}).get("strategy") or ("carry" if (led or {}).get("carry", {}).get("positions") else "gap")
+    car = (led or {}).get("carry") if led else None
 
     L: list[str] = []
     L.append("# Paper trading: latest run\n")
     L.append(f"- **Run:** {ts} ({event}), status **{status}**, scan took {dur:.0f}s")
     if status != "OK":
         L.append(f"- **Error:** `{err}`. No new entries were taken from this run; the next scheduled run retries.")
-    L.append("- **Mode:** paper only (dry run). Live trading is disabled.")
+    L.append(f"- **Mode:** paper only (dry run), strategy **{mode}**"
+             + (" (hold spot + short perp, collect funding)" if mode == "carry" else " (discount-gap entries)")
+             + ". Live trading is disabled.")
     if scan:
         L.append(f"- **Routes quoted:** {scan['quoted']} of {scan['eligible']} eligible; executable {scan['executable']}, "
                  f"non-executable {scan['nonExecutable']}, HL book failures {scan['hlBookFailures']}, fallbacks used {scan['fallbacks']}")
         if best:
             L.append(f"- **Best executable entry net:** {_fmt_pct(best['netEntryPct'])} on {route_label(best)} "
-                     f"(total edge {_fmt_pct(best.get('totalEdgePct'))}); entry threshold is {min_net:+.2f}%")
+                     f"(total edge {_fmt_pct(best.get('totalEdgePct'))}); "
+                     + (f"entry threshold is {min_net:+.2f}%" if mode != "carry" else
+                        "carry mode enters on funding (see Carry book), not on this gap"))
         L.append(f"- **Market regime:** {scan['regime'] or 'n/a'}")
         ses = scan.get("session") or {}
         if ses:
@@ -213,8 +268,54 @@ def write_reports(data: Path, run_start: datetime, ok: bool, err: str, dur: floa
                  f"over {led['closedTrades']} closed trades (win rate {led['winRatePct']:.1f}%, liquidations {led['liquidations']})")
         L.append(f"- **Idle reserve:** ${led['reserveUsd']:,.2f}; funding accrued on closed trades {_fmt_usd(led['totalFundingAccruedUsd'])}")
 
+    if car and (car.get("positions") or mode == "carry"):
+        t = car["totals"]
+        apr = car.get("aprOnCapitalPct")
+        L.append("\n## Carry book\n")
+        L.append(f"- **Total:** funding {_fmt_usd(t['fundingUsd'])}, fees {_fmt_usd(-t['feesUsd'])}, spot PnL "
+                 f"{_fmt_usd(t['spotPnlUsd'])}, short PnL {_fmt_usd(t['perpPnlUsd'])}"
+                 f"{', trims/re-hedges ' + _fmt_usd(t['otherUsd']) if abs(t['otherUsd']) >= 0.05 else ''}, "
+                 f"**net {_fmt_usd(t['netUsd'])}**; APR on total capital "
+                 f"**{(f'{apr:+.2f}%' if apr is not None else 'n/a (under 1h of history)')}**")
+        L.append(f"- **Total capital:** ${car['totalCapitalUsd']:,.2f} = spot budget ${car['spotBudgetUsd']:,.2f} + initial "
+                 f"reserve ${car['initialReserveUsd']:,.2f} + margin on open shorts ${car['openMarginUsd']:,.2f}; open "
+                 f"notional ${car['openNotionalUsd']:,.2f}; {car['openCount']} open, {car['closedCount']} closed, "
+                 f"{car['rotations']} rotations, {car['days']:.2f} days since the first carry entry")
+        L.append("- Fees = HL taker fees + gas (DEX swap fees and price impact are inside the executable spot prices). "
+                 "Open positions are valued at executable exit quotes.")
+        cp = (scan or {}).get("carryPlan") or {}
+        if cp:
+            rot = cp.get("rotation")
+            L.append(f"- **This run:** {cp.get('candidates', 0)} pairs passed every gate; opened "
+                     f"{', '.join(cp.get('opened') or []) or 'none'}"
+                     f"{'; rotated #' + str(rot['closeId']) + ' -> ' + rot['to'] if rot else ''}; slot ${cp.get('slotUsd', 0):,.0f} "
+                     f"x {cp.get('slots')}")
+            if cp.get("skipReasons"):
+                L.append("- **Why pairs were skipped:** " + ", ".join(f"{k} {v}" for k, v in cp["skipReasons"].items()))
+        if car.get("positions"):
+            L.append("")
+            L.append("| ID | Pair | Status | Size | Lev | Capital | Days | Funding | Fees | Spot PnL | Short PnL | Net | APR | Exit |")
+            L.append("| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |")
+            for p in sorted(car["positions"], key=lambda x: (x["status"] != "OPEN", -x["id"]))[:25]:
+                L.append(f"| #{p['id']} | {p['symbol']} / {p['hlCoin']} | {p['status']} | ${p['sizeUsd']:,.0f} | {p['leverage']:.1f}x | "
+                         f"${p['capitalUsd']:,.0f} | {p['days']:.2f} | {_fmt_usd(p['fundingUsd'])} | {_fmt_usd(-p['feesUsd'])} | "
+                         f"{_fmt_usd(p['spotPnlUsd'])} | {_fmt_usd(p['perpPnlUsd'])} | {_fmt_usd(p['netUsd'])} | "
+                         f"{_apr_txt(p['aprPct'])} | {p.get('exitReason') or ''} |")
+
+    if scan and scan.get("carryTop"):
+        L.append("\n## Top carry pairs (by expected carry)\n")
+        L.append("| Route | F7 APR | F3 APR | F24 APR | Entry net | Round trip | Payback | Score (APR) | Gate |")
+        L.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |")
+        f = lambda v, d=2: "n/a" if v is None else f"{float(v):+.{d}f}%"
+        for r in scan["carryTop"]:
+            gate = r.get("skipReason") or "pass"
+            pb = r.get("carryPaybackDays")
+            L.append(f"| {route_label(r)} | {f(r.get('carryF7'))} | {f(r.get('carryF3'))} | {f(r.get('carryF24'))} | "
+                     f"{_fmt_pct(r.get('netEntryPct'))} | {float(r.get('carryRtPct') or 0):.3f}% | "
+                     f"{(f'{pb:.1f}d' if pb is not None else 'n/a')} | {f(r.get('carryScoreApr'))} | {gate} |")
+
     if scan and scan["top"]:
-        L.append("\n## Top executable routes\n")
+        L.append("\n## Top executable routes (by entry net)\n")
         L.append("| Route | Multiplier | Buy px / share | HL short VWAP | Entry net | Funding APR (7d, conservative) | Total edge | Gate |")
         L.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |")
         for r in scan["top"]:
@@ -243,17 +344,20 @@ def write_reports(data: Path, run_start: datetime, ok: bool, err: str, dur: floa
     (rdir / "latest.md").write_text("\n".join(L) + "\n", encoding="utf-8")
 
     daily = rdir / f"{run_start.strftime('%Y-%m-%d')}.md"
-    if not daily.exists():
-        daily.write_text(
-            f"# Paper trading runs, {run_start.strftime('%Y-%m-%d')} (UTC)\n\n"
-            "| Time (UTC) | Status | Routes quoted | Best executable net | Best route | Opened | Closed | Open positions | Unrealized PnL | Realized PnL | Note |\n"
-            "| :--- | :--- | ---: | ---: | :--- | ---: | ---: | ---: | ---: | ---: | :--- |\n",
-            encoding="utf-8",
-        )
+    ensure_daily_file(daily, run_start.strftime('%Y-%m-%d'))
     note = err.replace("|", "/")[:160] if status != "OK" else event
-    row = (f"| {run_start.strftime('%H:%M')} | {status} | {scan['quoted'] if scan else 'n/a'} | "
-           f"{_fmt_pct(best['netEntryPct']) if best else 'n/a'} | {best['symbol'] + ' ' + best['hlCoin'] if best else 'n/a'} | "
-           f"{opened if led else 'n/a'} | {closed if led else 'n/a'} | {n_open if led else 'n/a'} | {_fmt_usd(upnl)} | {_fmt_usd(rpnl)} | {note} |")
+    ct = (car or {}).get("totals") or {}
+    apr = (car or {}).get("aprOnCapitalPct")
+    vals = [
+        run_start.strftime('%H:%M'), status, mode, str(scan['quoted']) if scan else 'n/a',
+        _fmt_pct(best['netEntryPct']) if best else 'n/a', best['symbol'] + ' ' + best['hlCoin'] if best else 'n/a',
+        str(opened) if led else 'n/a', str(closed) if led else 'n/a', str(n_open) if led else 'n/a',
+        _fmt_usd(ct.get("fundingUsd")) if car else 'n/a', _fmt_usd(-ct["feesUsd"]) if car else 'n/a',
+        _fmt_usd(ct.get("spotPnlUsd")) if car else 'n/a', _fmt_usd(ct.get("perpPnlUsd")) if car else 'n/a',
+        _fmt_usd(ct.get("netUsd")) if car else 'n/a', (f"{apr:+.2f}%" if apr is not None else 'n/a'),
+        _fmt_usd(upnl), _fmt_usd(rpnl), note,
+    ]
+    row = "| " + " | ".join(vals) + " |"
     with daily.open("a", encoding="utf-8") as fh:
         fh.write(row + "\n")
     return row

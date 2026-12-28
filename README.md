@@ -92,6 +92,11 @@ python3 scanner.py --json --out snapshot.json
 | `--trim-cooldown-hours` | `4` | Minimum hours between two `AUTO_TRIM`s of one position |
 | `--reserve-usd` | `5000` | Initial idle USDC reserve for Stage 4 Margin Guard auto-top-up |
 | `--min-net` | `0.15` | Minimum verified net entry `%` required to open a paper position |
+| `--strategy` | `carry` | Paper strategy: `carry` (hold spot + short perp, collect funding; see **Funding-carry mode**) or `gap` (the original discount-gap entries with TP / CONVERGED exits) |
+| `--carry-budget-usd` / `--carry-slots` | `5000` / `5` | Carry: total spot budget split equally over the slots (one pair per HL perp); each slot is quoted and sized at budget / slots, capped by `--max-pool-share-pct` of the pool |
+| `--carry-entry-apr` / `--carry-exit-apr` / `--carry-flip-apr` | `5` / `1` / `-25` | Carry: enter when 7d and 3d funding are both ≥ 5% APR; exit when 3d funding < 1% or 24h funding ≤ −25% |
+| `--carry-max-adverse` / `--carry-payback-days` / `--carry-hold-days` | `0.25` / `7` / `30` | Carry: spot may cost up to 0.25% more than the perp's per-share bid; the round trip must be paid back by funding within 7 days; costs are amortised over a 30-day hold in the score |
+| `--carry-rotate-margin` / `--carry-min-hold-rotate-hours` | `2` / `72` | Carry: rotate the weakest held pair when a candidate beats it by ≥ 2 APR points after switch costs and the held pair is ≥ 72h old |
 | `--db` | `paper_trades.db` | SQLite paper-trading database path (gitignored) |
 | `--event-log` | none | Optional local JSONL audit trail (no external alert service required) |
 | `--json` | off | Print full JSON snapshot to stdout |
@@ -227,14 +232,49 @@ Design choices: unknown earnings and an unknown calendar **block** (fail safe); 
 ### Real-World Catch from Live Quote Verification
 During US market hours on Dec 28, 2026, raw DexScreener mid-prices showed phantom positive spreads on `MUon` (`$731.62`), `NVDAon` (`$139.65`), and `GOOGLx` (`$288.16`). Stage 1 executable verification immediately caught that real buy quotes were **$746.29** (KyberSwap `MUon`), **$141.65** (KyberSwap `NVDAon`), and **$290.06** (Jupiter `GOOGLx`)—all *losses* vs Hyperliquid `l2Book` shorts—so the paper trader logged them and refused to open a single losing trade.
 
+## Funding-carry mode (paper default)
+
+A 62-day study (Oct 27 – Dec 28, 2026, 18 pools) found no robust edge in buying a discount and waiting for it to close: executable gaps close within minutes and sit inside costs. What pays is the **funding the short collects** (NVDA ~9%, GOOGL/MU ~8%, AMZN/META ~5.5%, TSLA ~4.6%, AAPL ~0.6% APR over the window). So the paper bot now runs as a **funding-carry** bot ([`carry.py`](./carry.py)): hold the token, short the same share count on the xyz perp, keep holding while funding is good. The gap strategy is still there behind `--strategy gap`.
+
+**Funding statistics.** Each is the lower of the window's median and 10% trimmed mean of hourly funding, so one spike cannot carry a decision: **F7** (7 days, level and ranking), **F3** (3 days, entry confirmation and the slow exit), **F24** (24 hours, sharp-flip exit).
+
+| Rule | Default | What it does |
+| :--- | :--- | :--- |
+| Cost | — | round trip `rt` = estimated exit cost (HL taker fee + gas + max(0.03%, entry price impact)) + max(0, −entry net). A discount at entry earns no credit |
+| Score | hold 30 d | expected carry APR = F7 − rt × 365 / 30. Pairs are ranked by it |
+| Entry | 5% APR | min(F7, F3) ≥ 5%, F24 above −25%, spot at most 0.25% above the perp's per-share bid, `rt` paid back by F7 within 7 days, pool deep enough (slot ≤ 2% of healthy-pool liquidity; a smaller pool gets a smaller position, down to 25% of a slot), every risk rule passes, and the 2-run confirmation |
+| Allocation | 5 × $1,000 | equal weight (budget / slots), **one pair per HL perp** (the best NVDA pool, not three NVDA shorts), short leverage per the interim tier caps (volatile 1x, standard 2x, bluechip 3x) |
+| Hold | — | no take-profit, no CONVERGED, no max-hold |
+| Exit | 1% APR | F3 < 1% (hysteresis against the 5% entry), or F24 ≤ −25% (sharp flip, after the first hour) |
+| Rotate | +2 APR pts | slots full: the best candidate's score, after also paying the held pair's exit cost, must beat the weakest held pair's F7 by ≥ 2 APR points; the held pair must be ≥ 72h old; one rotation per run |
+| Risk rules | unchanged | earnings blackout and pre-report de-risk to 1x, weekend/holiday de-lever and the internal-pricing entry block, Margin Guard and liquidation checks, volatility/news and ex-dividend entry blocks |
+| Multiplier change | — | the short is **re-hedged** to raw_qty × the new multiplier (the delta trades at the HL mark with the taker fee) instead of closing the pair |
+
+**Backtest of these rules** (same 62-day data; decisions every 4h or 6h bucket and fills at the *next* bucket's average price, so no look-ahead; live round-trip costs; first 7 days are warm-up, so 55 days traded; script `carrybt.py` in the study folder, not in this repo):
+
+| Fills | Budget | Trades | Rotations | Funding | Fees | Spot + short PnL | Net | APR on notional | APR on spot + 1x margin | Worst drawdown (of spot + 1x margin) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4h avg | 5 × $1k | 9 | 2 | $47.70 | $3.00 | −$10.36 | **$34.35** | 4.6% | 2.3% | −$80 (0.8%) |
+| 6h avg | 5 × $1k | 9 | 1 | $46.38 | $2.99 | −$11.50 | **$31.88** | 4.4% | 2.1% | −$63 (0.6%) |
+| 4h avg | 5 × $20k* | 9 | 2 | $596 | $20 | −$125 | **$452** | 5.1% | 2.5% | −$1,058 (0.5%) |
+| 6h avg | 5 × $20k* | 9 | 1 | $675 | $20 | −$177 | **$478** | 4.8% | 2.4% | −$1,048 (0.5%) |
+
+\* capped at ~$20k on NVDAc/GOOGLc/METAc/AMZNc, $5k on NVDAx/TSLAx/NVDAB, $1k elsewhere, so only ~$59–65k was deployed on average; for these rows the APR columns are on the capital actually deployed (on the full $100k + $100k margin it is ~1.5%). Funding earned was 6.3–6.8% APR on notional; about 1.8 points of it went to fees and to the spot-vs-perp basis drifting against the entry. The 1x-margin column is the honest capital base: a real account needs the spot money plus enough HL margin to sit at 1x through weekends and earnings. On the paper ledger's own accounting (spot + 2x margin + a reserve equal to the spot budget) the 5 × $1k book made ~1.7–1.8%. Exits: FUNDING_LOW 1–2, FUNDING_FLIP 1 (MSTR), ROTATE 1–2, 5 still open at the end.
+
+**Robustness.** Each threshold moved one at a time (entry 3/5/7%, exit 0/1/2%, payback 3/7/14 d, hold 14/30/60 d, rotate margin 1/2/4 pts, max adverse 0.1/0.25/0.5%, 4 vs 5 slots) kept the result between 1.6% and 2.5% APR on spot + 1x margin at both 4h and 6h fills, so the defaults are round numbers from a flat region, not a tuned peak. The max-adverse cap never bound in the data. The first version re-entered a different NVDA token minutes after a FUNDING_LOW exit (F7 still high, F3 low); requiring F3 ≥ 5% at entry fixed that.
+
+**What carry does not fix:** returns are modest (about cash-like on total capital), weekend funding can spike negative, and it carries issuer, bridge and smart-contract risk on four chains. Capacity is ~$20k per pair on the best Base pools.
+
+**Reports in carry mode:** `reports/latest.md` gets a **Carry book** (funding earned, fees, spot PnL, short PnL, net and APR per position and in total, APR on total capital = spot budget + initial reserve + margin posted on open shorts), the top pairs by expected carry with the gate each failed, and the skip reasons. The daily file gets Mode, Funding, Fees, Spot PnL, Short PnL, Net PnL and APR columns (an older day file is converted in place, rows kept). Fees are HL taker fees + gas (in the backtest, HL fees only); DEX swap fees and price impact are inside the executable spot prices.
+
 ## Paper trading (automatic)
 
 A GitHub Actions workflow, [`.github/workflows/paper-trade.yml`](./.github/workflows/paper-trade.yml), runs the paper trader on its own. It is **paper only**: no keys, no secrets, and live trading stays disabled (the runner never sets `LIVE_TRADING_ENABLED`, and strips it if present).
 
-**What runs, every 15 minutes** (`cron: */15 * * * *`, plus a manual button):
+**What runs, every 15 minutes** (`cron: 7,22,37,52 * * * *`, off the busy :00/:15 marks, plus a manual button):
 
 1. Restore the SQLite ledger (`paper_trades.db`) and the JSONL audit log (`events.jsonl`) from the `paper-data` branch. On the very first run the branch does not exist, so a fresh ledger starts with the default $5,000 reserve.
-2. Run one cycle of [`ci/paper_run.py`](./ci/paper_run.py), which calls `scanner.py --paper --db … --event-log … --leverage 3` with the other defaults (`--rank-by executable`, `--max-quotes 60`, `--min-net 0.15`, $1,000 size). Leverage 3 is clamped by the interim tier caps (volatile 1x, standard 2x, bluechip 3x) and the session/earnings caps, so the margin logic is exercised. That single pass reads share multipliers, quotes every eligible route, marks open positions to market on executable exit quotes (funding accrual, Margin Guard top-up / trim, session and earnings de-levering, exits), runs the risk rules, then opens new paper positions that clear every gate.
+2. Run one cycle of [`ci/paper_run.py`](./ci/paper_run.py), which calls `scanner.py --paper --strategy carry --db … --event-log … --leverage 3` with the other defaults (`--rank-by executable`, `--max-quotes 60`, 5 slots × $1,000). Leverage 3 is clamped by the interim tier caps (volatile 1x, standard 2x, bluechip 3x) and the session/earnings caps, so the margin logic is exercised. That single pass reads share multipliers, quotes every eligible route, marks open positions to market on executable exit quotes (funding accrual, Margin Guard top-up / trim, session and earnings de-levering, exits), runs the risk rules, then opens new paper positions that clear every gate (in carry mode: fills free slots with the best pairs by expected carry, or rotates at most one).
 3. Write `reports/latest.md` (the last run in full: routes quoted, best executable entry net, top routes, open positions, PnL, recent ledger events) and append one row to `reports/YYYY-MM-DD.md` (UTC day: time, status, routes quoted, best executable net, entries opened, open positions, paper PnL).
 4. Save everything back to `paper-data`.
 
@@ -254,7 +294,8 @@ Runs never overlap (`concurrency: paper-trade`) and each is capped at 12 minutes
 
 **Things to know:**
 
-- GitHub runs schedules on a best-effort basis: runs can start late (often 5–30 minutes at busy times, especially near the top of the hour) or be skipped. Expect fewer than 96 runs a day.
+- GitHub runs schedules on a best-effort basis: runs can start late (often 5–30 minutes at busy times, especially near the top of the hour) or be skipped. Expect fewer than 96 runs a day. On Dec 28, 2026 the schedule did not fire at all for the first ~4.5 hours after the workflow was added (only manual runs), so the cron line was re-committed on an off-minute schedule; if it still does not fire, run it from the Actions tab or use the fallback described in the PR notes.
+- A 15-minute schedule is about 96 short runs a day. Carry decisions change on a scale of hours to days, so an hourly or 30-minute schedule loses little; GitHub's terms ask that Actions be used for the project's own build/test/data work rather than as general compute, so keep runs short (no sleeping loops) and consider a slower cron if the bot runs for months.
 - GitHub disables scheduled workflows in a public repo after **60 days without repository activity**. GitHub does not say whether bot pushes to a non-default branch like `paper-data` count, so do not rely on them. Instead, once every 30 days a run calls the "enable workflow" API on itself (a no-op when it is already enabled, no commits made), which is the common way to keep a schedule alive. If GitHub still disables it, re-enable it from the Actions tab.
 - The quote APIs (KyberSwap, Jupiter Lite, Velora, LI.FI, DexScreener, Hyperliquid) are called from GitHub's shared runner IPs, which can be rate limited or blocked more often than a home connection. The fallback chain handles some of this; a run where nothing could be quoted shows up as `NO_DATA`.
 - During an outage, open positions are marked `STALE`: exits, trims and funding accrual are frozen until data comes back; then funding is taken from `fundingHistory` for the gap and liquidation is checked against the candle highs of the gap.
