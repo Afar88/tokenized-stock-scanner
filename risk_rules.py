@@ -249,6 +249,11 @@ def session_state(now_utc: datetime, cal: MarketCalendar, cfg: RiskConfig | None
         "internalReason": internal,
         "session": session,
         "etTime": now.strftime("%Y-%m-%d %H:%M %Z"),
+        # today's regular session bounds (UTC ISO; None when closed or unknown) - the maker book stops quoting at the close
+        "opensAtUtc": (today["opensAt"].astimezone(timezone.utc).isoformat()
+                       if wd < 5 and today and today.get("isOpen") and today.get("opensAt") else None),
+        "closesAtUtc": (today["closesAt"].astimezone(timezone.utc).isoformat()
+                        if wd < 5 and today and today.get("isOpen") and today.get("closesAt") else None),
     }
 
 

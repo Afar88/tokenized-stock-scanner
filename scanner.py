@@ -27,7 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from hl_info import HL_XYZ_STANDARD_TAKER_BPS, FundingProjector, is_growth_mode, select_hl_taker_bps
+from hl_info import HL_XYZ_STANDARD_TAKER_BPS, FundingProjector, is_growth_mode, select_hl_maker_bps, select_hl_taker_bps
 
 REGISTRY_PATH = Path(__file__).parent / "tokens.json"
 
@@ -79,6 +79,85 @@ def fetch_yahoo_price(symbol: str) -> dict[str, Any] | None:
         return None
 
 
+def maker_config_from_args(args: Any) -> Any:
+    from maker import MakerConfig
+
+    return MakerConfig(
+        offset_pct=args.maker_offset, take_net_pct=args.maker_take_net, size_usd=args.maker_size_usd,
+        max_markets=max(1, args.maker_max_markets), max_total_usd=args.maker_max_total_usd,
+        max_delta_usd=args.maker_max_delta_usd, quote_ttl_min=args.maker_quote_ttl_min,
+        max_hold_hours=args.maker_max_hold_hours, leverage=max(1.0, min(float(args.leverage), 5.0)),
+    )
+
+
+def run_maker(
+    pt: Any, verified: list[dict[str, Any]], snap: dict[str, Any], args: Any, risk_ctx: Any,
+    multipliers: dict[str, dict[str, Any]] | None, changed: dict[str, float], hl_by_coin: dict[str, dict[str, Any]],
+    book_cache: Any, run_now: datetime,
+) -> None:
+    """
+    Maker mode, after legacy (gap/carry) positions were updated: run the entry
+    rules on every quoted route, then one maker cycle (resolve last run's
+    quotes, hedge/unwind filled legs, kill switches, post new quotes).
+    """
+    from hl_info import fetch_candles
+    from maker import MakerBook, MakerIO, run_maker_cycle
+    from quotes import fetch_dex_buy_quote, fetch_dex_sell_quote, walk_l2_book_qty
+    from risk_rules import INTERIM_LEVERAGE_CAPS
+    from signals import get_volatility_tier
+
+    cfg = maker_config_from_args(args)
+    for r in verified:
+        r["strategy"] = "maker"
+    snap["riskStats"] = apply_risk_rules(
+        verified, risk_ctx, store=pt, multipliers=multipliers, changed_multipliers=changed,
+        hl_by_coin=hl_by_coin, min_net_pct=-1e9,
+    )
+    history = risk_ctx.history
+
+    def candles(coin: str, start_ms: int, end_ms: int) -> list[dict[str, Any]]:
+        if start_ms >= history.now_ms() - 29 * 60_000 and end_ms >= history.now_ms() - 60_000:
+            cs = history.recent_candles(coin, 30)
+            return [c for c in cs if int(c.get("t") or 0) >= start_ms - 60_000]
+        return fetch_candles(coin, start_ms, end_ms, "1m")
+
+    def buy_quote(obj: dict[str, Any], size_usd: float) -> dict[str, Any] | None:
+        # A route quoted this run at (about) this size is reused: it IS this run's executable quote
+        if obj.get("buyPxRaw") and obj.get("executable") and abs(float(obj.get("sizeUsd") or 0) - size_usd) <= 0.05 * size_usd:
+            return {"effectivePx": float(obj["buyPxRaw"]), "qty": float(obj.get("rawQty") or 0),
+                    "gasUsd": float(obj.get("gasUsd") or 0), "quoteSource": obj.get("quoteSource")}
+        return fetch_dex_buy_quote(obj["chain"], obj["address"], obj.get("decimals"), size_usd)
+
+    def sell_quote(p: dict[str, Any], raw_qty: float) -> dict[str, Any] | None:
+        return fetch_dex_sell_quote(p["chain"], p["address"], p.get("decimals"), raw_qty, prefer_source=p.get("quote_source"))
+
+    def cover_px(coin: str, qty: float) -> float | None:
+        book = book_cache.get(coin) if book_cache else None
+        if not book or not book.get("asks"):
+            return None
+        w = walk_l2_book_qty(book["asks"], qty)
+        return w["vwap"] if w["vwap"] > 0 and w["unfilledQty"] <= qty * 0.05 else None
+
+    def funding(coin: str, start_ms: int, end_ms: int) -> list[float] | None:
+        return history.funding_rates(coin, start_ms, end_ms)
+
+    def lev_for(ticker: str) -> float:
+        tier = get_volatility_tier(ticker or "")[0]
+        return max(1.0, min(cfg.leverage, INTERIM_LEVERAGE_CAPS.get(tier, 2.0)))
+
+    io = MakerIO(candles=candles, buy_quote=buy_quote, sell_quote=sell_quote, cover_px=cover_px, funding=funding,
+                 entry_blocks=lambda r: list(r.get("riskBlocks") or []),
+                 derisk=lambda t: bool(risk_ctx.in_earnings_derisk(t)) if t else False)
+    book = MakerBook(pt.conn)
+    capital = cfg.max_total_usd * (1.0 + 1.0 / min(cfg.leverage, 2.0))  # notional + margin at the standard-tier cap
+    book.set_meta("maker_capital_usd", f"{capital:.2f}")
+    plan = run_maker_cycle(book, now=run_now, cfg=cfg, hl_by_coin=hl_by_coin, routes=verified,
+                           session=risk_ctx.session, io=io, leverage_for=lev_for)
+    pt.conn.commit()
+    snap["makerPlan"] = plan
+    snap["entryStats"] = {"opened": len(plan.get("taken") or []), "executorRejects": {}}
+
+
 def fetch_hyperliquid_xyz() -> dict[str, dict[str, Any]]:
     try:
         res = http_post_json(
@@ -96,6 +175,7 @@ def fetch_hyperliquid_xyz() -> dict[str, dict[str, Any]]:
             oi_coins = float(c.get("openInterest") or 0)
             vol_24h = float(c.get("dayNtlVlm") or 0)
             taker_bps, fee_src = select_hl_taker_bps(u)
+            maker_bps, _ = select_hl_maker_bps(u)
             out[name] = {
                 "coin": name,
                 "markPx": mark,
@@ -108,6 +188,9 @@ def fetch_hyperliquid_xyz() -> dict[str, dict[str, Any]]:
                 "deployerFeeScale": u.get("deployerFeeScale"),
                 "hlTakerBps": taker_bps,
                 "hlFeeSource": fee_src,
+                "hlMakerBps": maker_bps,
+                "szDecimals": int(u["szDecimals"]) if u.get("szDecimals") is not None else None,
+                "midPx": float(c["midPx"]) if c.get("midPx") else None,
                 "maxLeverage": float(u["maxLeverage"]) if u.get("maxLeverage") else None,
                 "onlyIsolated": bool(u.get("onlyIsolated")),
                 "openInterestUsd": round(oi_coins * mark, 2),
@@ -1111,9 +1194,18 @@ def main() -> int:
     ap.add_argument("--trim-cooldown-hours", type=float, default=4.0, help="Minimum hours between AUTO_TRIMs of one position (default 4)")
     ap.add_argument("--reserve-usd", type=float, default=5000.0, help="Initial idle USDC reserve for Margin Guard auto-top-up")
     ap.add_argument("--min-net", type=float, default=0.15, help="Min verified net entry %% to open a paper position (default: 0.15)")
-    ap.add_argument("--strategy", choices=["carry", "gap"], default="carry",
-                    help="Paper strategy: 'carry' = hold spot + short perp and collect funding (default); "
-                         "'gap' = the original discount-gap entry with TP/CONVERGED exits")
+    ap.add_argument("--strategy", choices=["maker", "carry", "gap"], default="maker",
+                    help="Paper strategy: 'maker' = rest limit orders on the HL perp around fair value and hedge with the "
+                         "token once filled (default, README 'Maker mode'); 'carry' = hold spot + short perp and collect "
+                         "funding; 'gap' = the original discount-gap entries")
+    ap.add_argument("--maker-offset", type=float, default=0.20, help="Maker: quote distance from fair value in %% (default 0.20)")
+    ap.add_argument("--maker-take-net", type=float, default=0.35, help="Maker: take liquidity (both legs at once) when the executable gap nets >= this %% (default 0.35)")
+    ap.add_argument("--maker-size-usd", type=float, default=1000.0, help="Maker: notional per market (default 1000)")
+    ap.add_argument("--maker-max-markets", type=int, default=5, help="Maker: max markets with a position or resting ask (default 5)")
+    ap.add_argument("--maker-max-total-usd", type=float, default=5000.0, help="Maker: max open notional + resting asks (default 5000)")
+    ap.add_argument("--maker-max-delta-usd", type=float, default=3000.0, help="Maker: kill switch on |unhedged delta| incl. resting asks (default 3000)")
+    ap.add_argument("--maker-quote-ttl-min", type=float, default=20.0, help="Maker: longest a paper quote is assumed to rest (default 20)")
+    ap.add_argument("--maker-max-hold-hours", type=float, default=120.0, help="Maker: close a hedged pair as a taker after this long (default 120)")
     ap.add_argument("--carry-budget-usd", type=float, default=5000.0, help="Carry: total spot budget, split equally over --carry-slots (default 5000)")
     ap.add_argument("--carry-slots", type=int, default=5, help="Carry: max open pairs, one per HL perp (default 5)")
     ap.add_argument("--carry-entry-apr", type=float, default=5.0, help="Carry: enter when min(7d, 3d) funding APR %% >= this (default 5)")
@@ -1148,6 +1240,9 @@ def main() -> int:
     tfilter = [t.upper() for t in args.ticker] if args.ticker else None
     do_verify = args.verify_quotes or args.paper
     carry_mode = bool(args.paper and args.strategy == "carry")
+    maker_mode = bool(args.paper and args.strategy == "maker")
+    if maker_mode:
+        args.size = float(args.maker_size_usd)  # quote every route at the maker per-market size
     carry_cfg = None
     if carry_mode:
         from carry import CarryConfig
@@ -1289,7 +1384,9 @@ def main() -> int:
                     converge_noise_pct=args.converge_noise_pct, carry_cfg=carry_cfg, current_multipliers=cur_mults,
                 )
 
-                if carry_mode:
+                if maker_mode:
+                    run_maker(pt, verified, snap, args, risk_ctx, multipliers, changed, hl_by_coin, book_cache, run_now)
+                elif carry_mode:
                     run_carry_entries(
                         pt, verified, snap, args, carry_cfg, risk_ctx, multipliers, changed, hl_by_coin,
                         exit_quotes, _caps, cur_mults, run_now,

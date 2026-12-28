@@ -92,7 +92,12 @@ python3 scanner.py --json --out snapshot.json
 | `--trim-cooldown-hours` | `4` | Minimum hours between two `AUTO_TRIM`s of one position |
 | `--reserve-usd` | `5000` | Initial idle USDC reserve for Stage 4 Margin Guard auto-top-up |
 | `--min-net` | `0.15` | Minimum verified net entry `%` required to open a paper position |
-| `--strategy` | `carry` | Paper strategy: `carry` (hold spot + short perp, collect funding; see **Funding-carry mode**) or `gap` (the original discount-gap entries with TP / CONVERGED exits) |
+| `--strategy` | `maker` | Paper strategy: `maker` (limit orders on the HL perp around fair value, token hedge once filled; see **Maker mode**), `carry` (hold spot + short perp, collect funding; see **Funding-carry mode**) or `gap` (the original discount-gap entries with TP / CONVERGED exits) |
+| `--maker-offset` | `0.20` | Maker: quote distance from fair value in % (backtest pick, see **Maker mode**) |
+| `--maker-take-net` | `0.35` | Maker: take liquidity (both legs at once) when the executable gap nets at least this % |
+| `--maker-size-usd` / `--maker-max-markets` / `--maker-max-total-usd` | `1000` / `5` / `5000` | Maker: notional per market, markets with a position or resting ask, total open notional + resting asks |
+| `--maker-max-delta-usd` | `3000` | Maker kill switch: no new asks while unhedged delta plus resting asks would exceed this |
+| `--maker-quote-ttl-min` / `--maker-max-hold-hours` | `20` / `120` | Maker: longest a paper quote is assumed to rest; a hedged pair whose closing bid never fills is closed as a taker after this long |
 | `--carry-budget-usd` / `--carry-slots` | `5000` / `5` | Carry: total spot budget split equally over the slots (one pair per HL perp); each slot is quoted and sized at budget / slots, capped by `--max-pool-share-pct` of the pool |
 | `--carry-entry-apr` / `--carry-exit-apr` / `--carry-flip-apr` | `5` / `1` / `-25` | Carry: enter when 7d and 3d funding are both ≥ 5% APR; exit when 3d funding < 1% or 24h funding ≤ −25% |
 | `--carry-max-adverse` / `--carry-payback-days` / `--carry-hold-days` | `0.25` / `7` / `30` | Carry: spot may cost up to 0.25% more than the perp's per-share bid; the round trip must be paid back by funding within 7 days; costs are amortised over a 30-day hold in the score |
@@ -232,9 +237,58 @@ Design choices: unknown earnings and an unknown calendar **block** (fail safe); 
 ### Real-World Catch from Live Quote Verification
 During US market hours on Dec 28, 2026, raw DexScreener mid-prices showed phantom positive spreads on `MUon` (`$731.62`), `NVDAon` (`$139.65`), and `GOOGLx` (`$288.16`). Stage 1 executable verification immediately caught that real buy quotes were **$746.29** (KyberSwap `MUon`), **$141.65** (KyberSwap `NVDAon`), and **$290.06** (Jupiter `GOOGLx`)—all *losses* vs Hyperliquid `l2Book` shorts—so the paper trader logged them and refused to open a single losing trade.
 
-## Funding-carry mode (paper default)
+## Maker mode (paper default)
 
-A 62-day study (Oct 27 – Dec 28, 2026, 18 pools) found no robust edge in buying a discount and waiting for it to close: executable gaps close within minutes and sit inside costs. What pays is the **funding the short collects** (NVDA ~9%, GOOGL/MU ~8%, AMZN/META ~5.5%, TSLA ~4.6%, AAPL ~0.6% APR over the window). So the paper bot now runs as a **funding-carry** bot ([`carry.py`](./carry.py)): hold the token, short the same share count on the xyz perp, keep holding while funding is good. The gap strategy is still there behind `--strategy gap`.
+Since 2026-12-29 the paper bot runs trader CBB's limit-order (maker) method ([`maker.py`](./maker.py)), adapted to our venues. CBB (X article, 2026-09-02) treats a fast real price as fair value, rests maker orders on Hyperliquid HIP-3 xyz perps about 0.12% from fair, re-quotes when fair moves 0.02%, takes liquidity only on big gaps, hedges on the other venue (IBKR for him) only once a quote is filled, caps size per market, adds spread pre-market, and stops on a `maxDelta` kill switch and on stale data (he lost $1.1M when a stale feed made his bot hedge a delta that did not exist). Our hedge venue is the tokenized-stock DEX pools (per-share via [`multipliers.py`](./multipliers.py), executable quotes via [`quotes.py`](./quotes.py)), and the tokens cannot be shorted, so the perp leg is always the short:
+
+| Step | What the paper bot does |
+| :--- | :--- |
+| Open | Flat market: rest an **ASK** on the perp at fair × (1 + offset). When it fills (a short opened), buy the token for the same share count at the **next run's** executable quote on the best pool. |
+| Close | Hedged pair: rest a **BID** on the short at fair × (1 − offset). When it fills (short covered), sell the token at the next run's executable quote. |
+| Take | When the executable taker gap (HL bid VWAP vs executable token buy, after taker fee + gas) nets at least `--maker-take-net` (0.35%), both legs are opened at once, like the gap mode (2-run confirmation still applies to taking). |
+| Hold? | A hedged pair is **not** handed to the carry book. The maker book exists to harvest the quote spread and turn capital over; the funding the short earns while the closing bid rests is counted. Mixing in carry holds would blur what the paper data teaches about the maker edge. Carry stays available with `--strategy carry`. |
+
+**Fees (official).** Hyperliquid's tier-0 core perp fees are 0.045% taker / 0.015% maker ([fee docs](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/fees)). HIP-3 markets charge base × (1 + deployer scale) for scale ≤ 1 ([HIP-3 deployer actions](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/hip-3-deployer-actions)); trade.xyz uses scale 1.0, so standard xyz fees are **0.09% taker / 0.03% maker** ([trade.xyz fees](https://docs.trade.xyz/perp-mechanics/fees)). Growth mode cuts all-in fees, rebates and volume credit by 90%: **0.009% taker / 0.003% maker**. On 2026-12-28 the `metaAndAssetCtxs` API showed `growthMode: enabled` and `deployerFeeScale 1.0` on the single-stock perps except non-eligible ones such as MSTR and GOLD. There is **no maker rebate at tier 0**: rebates (−0.001% to −0.003%) need more than 0.5% of 14-day maker volume share and are also cut 90% in growth mode. The bot reads growth mode and scale per market (`hl_info.select_hl_maker_bps`).
+
+**Fair value = the HL oracle price.** During US hours trade.xyz feeds the oracle from the real stock price, which is the closest thing we have to CBB's fast real price. The mark is a median that includes the very book we quote into (circular), and the token mid is thin, lags, and carries the multiplier and pool basis. Mark and token are used as **guards** instead.
+
+**Rules and kill switches**
+
+- Quotes only in the **US regular session** (`risk_rules.session_state`, NYSE calendar incl. holidays and early closes), never after the close; +0.05% extra spread in the first 30 minutes after the open (our version of CBB's pre-market spread).
+- New asks pass the existing entry rules (earnings blackout / unknown earnings, ex-dividend and multiplier changes, internal pricing, 1h/15m volatility, mark-oracle gap, spread jump); the 2-run confirmation is skipped for resting quotes. Earnings de-risk closes a hedged pair as a taker.
+- **Stale data** blocks a market: newest HL 1m candle older than 5 minutes, |mark − oracle| or |last trade − oracle| > 0.5%, oracle frozen since the last run while trades moved ≥ 0.10%, token quote more than 1% from fair, or last run's fill could not be resolved (candles missing).
+- **Limits:** one position per perp, $1,000 per market, at most 5 markets and $5,000 of open notional plus resting asks.
+- **maxDelta:** no new asks while |unhedged delta| plus the resting asks that could fill exceeds $3,000; closing bids still rest (they reduce risk). A hedge that cannot be priced for 2 runs closes the short as a taker and trips the switch for that run. A hedged pair whose bid never fills is closed as a taker after 120 hours.
+
+**Paper fill model (conservative).** A quote rests from the run that posts it until the next run (capped at 20 minutes and at the close). It fills only if HL 1m candles that **started after it was posted** traded **through** it by at least one price tick (5 significant figures, at most 6 − szDecimals decimals); a touch is not a fill and there are no partial fills. The hedge (or the token sale after a cover) is priced at the **next run's** executable DEX quote, so the hedge lag and adverse selection are paid in full.
+
+**This is an approximation.** A real maker bot is an always-on process on the Hyperliquid websocket that re-quotes within seconds (CBB's 0.02% rule) and hedges within a second of a fill. A 15-minute GitHub cron cannot do that: our quotes sit stale for up to 20 minutes, which invites exactly the fills a live bot would have pulled, and our hedge waits for the next run. Paper results will therefore differ from a live bot in both directions; treat them as a way to learn fill rates, adverse selection and hedge costs, not as a forecast.
+
+**Backtest (2026-12-28, HL candles + DEX 5m OHLCV; script and data outside the repo).** Same model as the paper engine: runs every 15 minutes in regular hours, fair = HL last trade (the historical oracle is not in the candle API), $1,000 per quote, maker fee 0.003% (growth mode), DEX half-spread and gas from executable quotes measured on 2026-12-28, funding from hourly prints. "Maker vs fair" is the spread kept after the market moved (our ask vs fair when hedged, plus fair when unwound vs our bid); "basis + DEX" is the token leg's drift vs the perp after DEX costs. APR is on $1,500 of capital per market (token + 2x short margin) over the calendar window.
+
+| Set | Offset | Asks | Fills (rate) | Round trips | Maker vs fair | Basis + DEX | Fees + gas | Net / round trip | Adverse sel. ask / bid | Net $ | APR |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 5 DEX pairs (AMZNc, GOOGLc, METAc, NVDAc, NVDAx), 5m, ~11.6 days | 0.08% | 291 | 188 (65%) | 184 | +0.083% | −0.036% | 0.041% | **+0.007%** ($0.07) | +0.002% / −0.084% | +$13.89 | +5.8% |
+| same | 0.12% | 292 | 152 (52%) | 150 | +0.134% | +0.001% | 0.041% | **+0.095%** ($0.95) | −0.003% / −0.130% | +$145.05 | +60.6% |
+| same | 0.20% | 264 | 108 (41%) | 104 | +0.154% | −0.022% | 0.042% | **+0.092%** ($0.92) | −0.038% / −0.113% | +$99.36 | +41.5% |
+| 12 perps, hedge at HL fair (no DEX), 5m, ~17 days | 0.08% | 1,514 | 1,010 (67%) | 1,002 | −0.060% | n/a | 0.006% | **−0.065%** | +0.049% / +0.014% | −$641 | −75% |
+| same | 0.12% | 1,506 | 846 (56%) | 838 | −0.048% | n/a | 0.006% | **−0.053%** | +0.039% / +0.011% | −$442 | −52% |
+| same | 0.20% | 1,501 | 608 (41%) | 598 | −0.037% | n/a | 0.006% | **−0.042%** | +0.014% / +0.025% | −$237 | −28% |
+| 5 DEX pairs, 1m candles, real :07/:22/:37/:52 runs, one session (Dec 28) | 0.08% | 54 | 24 | 21 | +0.070% | +0.048% | 0.040% | +0.078% | +0.047% / −0.116% | +$24.58 | n/a (1 day) |
+| same | 0.12% | 54 | 17 | 16 | +0.010% | +0.063% | 0.040% | +0.033% | +0.057% / −0.066% | +$9.15 | n/a |
+| same | 0.20% | 70 | 11 | 7 | −0.061% | +0.049% | 0.041% | −0.053% | +0.106% / −0.038% | +$5.51 | n/a |
+
+How to read it honestly:
+
+- The DEX-hedged set is positive at 0.12% and 0.20% (about +0.09% per round trip), but it is small (one to two weeks, 104–184 round trips) and **carried by the two NVDA pools**; AMZNc lost at every offset.
+- The broader perp-only test (12 perps, 17 days, the same quotes hedged at HL fair, so no DEX noise) is **negative at every offset**: fills come when the price is running through the quote, and with quotes that sit 15–20 minutes the move usually continues (adverse selection of +0.01% to +0.05% per fill eats the spread). Wider is less bad.
+- The one-session 1m check favours tighter quotes, but with 7–21 round trips it is noise.
+- **Chosen offset: 0.20%.** No offset is robustly positive, so the most conservative one is used: it has the fewest fills and the least negative perp-only result, and it ties 0.12% in the DEX-hedged set. The paper data from live runs is meant to settle this; change it with `--maker-offset`.
+- Not modelled: the opening extra spread's effect on fill rates beyond the first 30 minutes, queue position (we assume we are filled whenever the market trades through), partial fills, HL book depth at our price, DEX quote changes between the 5m bars, and the historical oracle.
+
+## Funding-carry mode (`--strategy carry`)
+
+A 62-day study (Oct 27 – Dec 28, 2026, 18 pools) found no robust edge in buying a discount and waiting for it to close: executable gaps close within minutes and sit inside costs. What pays is the **funding the short collects** (NVDA ~9%, GOOGL/MU ~8%, AMZN/META ~5.5%, TSLA ~4.6%, AAPL ~0.6% APR over the window). So the paper bot ran as a **funding-carry** bot until 2026-12-29 (the **maker** mode is the default now; carry stays behind `--strategy carry`) ([`carry.py`](./carry.py)): hold the token, short the same share count on the xyz perp, keep holding while funding is good. The gap strategy is still there behind `--strategy gap`.
 
 **Funding statistics.** Each is the lower of the window's median and 10% trimmed mean of hourly funding, so one spike cannot carry a decision: **F7** (7 days, level and ranking), **F3** (3 days, entry confirmation and the slow exit), **F24** (24 hours, sharp-flip exit).
 
@@ -271,10 +325,10 @@ A 62-day study (Oct 27 – Dec 28, 2026, 18 pools) found no robust edge in buyin
 
 A GitHub Actions workflow, [`.github/workflows/paper-trade.yml`](./.github/workflows/paper-trade.yml), runs the paper trader on its own. It is **paper only**: no keys, no secrets, and live trading stays disabled (the runner never sets `LIVE_TRADING_ENABLED`, and strips it if present).
 
-**What runs, every 15 minutes** (`cron: 7,22,37,52 * * * *`, off the busy :00/:15 marks, plus a manual button):
+**What runs, every 15 minutes** (`cron: 7,22,37,51 * * * *`, off the busy :00/:15 marks, plus a manual button):
 
 1. Restore the SQLite ledger (`paper_trades.db`) and the JSONL audit log (`events.jsonl`) from the `paper-data` branch. On the very first run the branch does not exist, so a fresh ledger starts with the default $5,000 reserve.
-2. Run one cycle of [`ci/paper_run.py`](./ci/paper_run.py), which calls `scanner.py --paper --strategy carry --db … --event-log … --leverage 3` with the other defaults (`--rank-by executable`, `--max-quotes 60`, 5 slots × $1,000). Leverage 3 is clamped by the interim tier caps (volatile 1x, standard 2x, bluechip 3x) and the session/earnings caps, so the margin logic is exercised. That single pass reads share multipliers, quotes every eligible route, marks open positions to market on executable exit quotes (funding accrual, Margin Guard top-up / trim, session and earnings de-levering, exits), runs the risk rules, then opens new paper positions that clear every gate (in carry mode: fills free slots with the best pairs by expected carry, or rotates at most one).
+2. Run one cycle of [`ci/paper_run.py`](./ci/paper_run.py), which calls `scanner.py --paper --strategy maker --db … --event-log … --leverage 3` with the other defaults (`--rank-by executable`, `--max-quotes 60`, maker offset 0.20%, $1,000 per market, 5 markets). Leverage 3 is clamped by the interim tier caps (volatile 1x, standard 2x, bluechip 3x) and the session/earnings caps, so the margin logic is exercised. That single pass reads share multipliers, quotes every eligible route, marks open positions to market on executable exit quotes (funding accrual, Margin Guard top-up / trim, session and earnings de-levering, exits), runs the risk rules, then runs the strategy: in maker mode it resolves last run's quotes against HL 1m candles, hedges or unwinds filled legs at this run's executable quotes, applies the kill switches and posts the next quotes (see **Maker mode**); in carry mode it fills free slots with the best pairs by expected carry, or rotates at most one. Positions opened under an earlier strategy keep being managed by their own exit rules.
 3. Write `reports/latest.md` (the last run in full: routes quoted, best executable entry net, top routes, open positions, PnL, recent ledger events) and append one row to `reports/YYYY-MM-DD.md` (UTC day: time, status, routes quoted, best executable net, entries opened, open positions, paper PnL).
 4. Save everything back to `paper-data`.
 
@@ -295,7 +349,7 @@ Runs never overlap (`concurrency: paper-trade`) and each is capped at 12 minutes
 **Things to know:**
 
 - GitHub runs schedules on a best-effort basis: runs can start late (often 5–30 minutes at busy times, especially near the top of the hour) or be skipped. Expect fewer than 96 runs a day. On Dec 28, 2026 the schedule did not fire at all for the first ~4.5 hours after the workflow was added (only manual runs), so the cron line was re-committed on an off-minute schedule; if it still does not fire, run it from the Actions tab or use the fallback described in the PR notes.
-- A 15-minute schedule is about 96 short runs a day. Carry decisions change on a scale of hours to days, so an hourly or 30-minute schedule loses little; GitHub's terms ask that Actions be used for the project's own build/test/data work rather than as general compute, so keep runs short (no sleeping loops) and consider a slower cron if the bot runs for months.
+- A 15-minute schedule is about 96 short runs a day. A real maker bot needs seconds-level re-quotes that no cron can give (see **Maker mode**), and a slower cron would only make the paper quotes staler; carry decisions change on a scale of hours to days, so `--strategy carry` loses little on an hourly or 30-minute schedule; GitHub's terms ask that Actions be used for the project's own build/test/data work rather than as general compute, so keep runs short (no sleeping loops) and consider a slower cron if the bot runs for months.
 - GitHub disables scheduled workflows in a public repo after **60 days without repository activity**. GitHub does not say whether bot pushes to a non-default branch like `paper-data` count, so do not rely on them. Instead, once every 30 days a run calls the "enable workflow" API on itself (a no-op when it is already enabled, no commits made), which is the common way to keep a schedule alive. If GitHub still disables it, re-enable it from the Actions tab.
 - The quote APIs (KyberSwap, Jupiter Lite, Velora, LI.FI, DexScreener, Hyperliquid) are called from GitHub's shared runner IPs, which can be rate limited or blocked more often than a home connection. The fallback chain handles some of this; a run where nothing could be quoted shows up as `NO_DATA`.
 - During an outage, open positions are marked `STALE`: exits, trims and funding accrual are frozen until data comes back; then funding is taken from `fundingHistory` for the gap and liquidation is checked against the candle highs of the gap.

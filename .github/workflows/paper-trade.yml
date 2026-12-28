@@ -38,7 +38,7 @@ jobs:
         # --strategy carry = funding-carry book (README "Funding-carry mode"); --strategy gap = the old gap entries.
         # --leverage 3 is clamped by the interim tier caps (volatile 1x, standard 2x,
         # bluechip 3x) and the weekend/holiday/earnings caps, so the margin logic is exercised.
-        run: python3 ci/paper_run.py --data-dir paper-data --row-out "$RUNNER_TEMP/row.md" --strategy carry --leverage 3
+        run: python3 ci/paper_run.py --data-dir paper-data --row-out "$RUNNER_TEMP/row.md" --strategy maker --leverage 3
 
       - name: Keepalive (at most once every 30 days)
         env:
