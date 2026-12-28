@@ -113,6 +113,18 @@ def ledger_summary(db: Path, run_start: datetime) -> dict:
             "SELECT id, symbol, hl_coin, size_usd, leverage, entry_spread_pct FROM positions WHERE opened_at >= ?", (start,))]
         rep["closedThisRun"] = [dict(r) for r in pt.conn.execute(
             "SELECT id, symbol, hl_coin, realized_pnl_usd, exit_reason, status FROM positions WHERE closed_at >= ?", (start,))]
+        has_maker = pt.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='maker_positions'").fetchone() is not None
+        if has_maker:
+            from maker import MakerBook
+
+            mb = MakerBook(pt.conn)
+            cap = float(mb.meta("maker_capital_usd") or 0) or 7500.0
+            rep["maker"] = mb.report(_now(), cap)
+            rep["maker"]["openedThisRun"] = pt.conn.execute(
+                "SELECT COUNT(*) FROM maker_positions WHERE opened_at >= ?", (start,)).fetchone()[0]
+            rep["maker"]["closedThisRun"] = pt.conn.execute(
+                "SELECT COUNT(*) FROM maker_positions WHERE closed_at >= ?", (start,)).fetchone()[0]
     finally:
         pt.close()
     return rep
@@ -148,7 +160,9 @@ def scan_summary(snap: dict) -> dict:
         "carryPlan": snap.get("carryPlan"),
         "carryTop": sorted((r for r in verified if r.get("carryScoreApr") is not None),
                            key=lambda r: float(r["carryScoreApr"]), reverse=True)[:8],
-        "strategy": "carry" if snap.get("carryPlan") is not None else "gap",
+        "makerPlan": snap.get("makerPlan"),
+        "strategy": ("maker" if snap.get("makerPlan") is not None
+                     else "carry" if snap.get("carryPlan") is not None else "gap"),
     }
 
 
@@ -226,7 +240,8 @@ def write_reports(data: Path, run_start: datetime, ok: bool, err: str, dur: floa
     if status != "OK":
         L.append(f"- **Error:** `{err}`. No new entries were taken from this run; the next scheduled run retries.")
     L.append(f"- **Mode:** paper only (dry run), strategy **{mode}**"
-             + (" (hold spot + short perp, collect funding)" if mode == "carry" else " (discount-gap entries)")
+             + {"carry": " (hold spot + short perp, collect funding)",
+                "maker": " (limit orders on the HL perp around fair value, token hedge once filled)"}.get(mode, " (discount-gap entries)")
              + ". Live trading is disabled.")
     if scan:
         L.append(f"- **Routes quoted:** {scan['quoted']} of {scan['eligible']} eligible; executable {scan['executable']}, "
@@ -234,8 +249,9 @@ def write_reports(data: Path, run_start: datetime, ok: bool, err: str, dur: floa
         if best:
             L.append(f"- **Best executable entry net:** {_fmt_pct(best['netEntryPct'])} on {route_label(best)} "
                      f"(total edge {_fmt_pct(best.get('totalEdgePct'))}); "
-                     + (f"entry threshold is {min_net:+.2f}%" if mode != "carry" else
-                        "carry mode enters on funding (see Carry book), not on this gap"))
+                     + (f"entry threshold is {min_net:+.2f}%" if mode == "gap" else
+                        "carry mode enters on funding (see Carry book), not on this gap" if mode == "carry" else
+                        "maker mode takes liquidity only above its take threshold (see Maker book)"))
         L.append(f"- **Market regime:** {scan['regime'] or 'n/a'}")
         ses = scan.get("session") or {}
         if ses:
@@ -267,6 +283,52 @@ def write_reports(data: Path, run_start: datetime, ok: bool, err: str, dur: floa
         L.append(f"- **Open positions:** {n_open}; unrealized PnL {_fmt_usd(upnl)}; realized PnL {_fmt_usd(rpnl)} "
                  f"over {led['closedTrades']} closed trades (win rate {led['winRatePct']:.1f}%, liquidations {led['liquidations']})")
         L.append(f"- **Idle reserve:** ${led['reserveUsd']:,.2f}; funding accrued on closed trades {_fmt_usd(led['totalFundingAccruedUsd'])}")
+
+    mk = (led or {}).get("maker") if led else None
+    if mk and (mk.get("roundTrips") or mk.get("openCount") or mk.get("asksPosted") or mode == "maker"):
+        t = mk["totals"]
+        apr = mk.get("aprOnCapitalPct")
+        L.append("\n## Maker book\n")
+        L.append(f"- **Total:** short PnL {_fmt_usd(t['perp'])}, token PnL {_fmt_usd(t['token'])}, fees {_fmt_usd(-t['fees'])}, "
+                 f"gas {_fmt_usd(-t['gas'])}, funding {_fmt_usd(t['funding'])}, realized **{_fmt_usd(t['net'])}**; open "
+                 f"inventory {_fmt_usd(mk['unrealizedUsd'])} (at fair and the latest token quote, before exit costs); "
+                 f"**net {_fmt_usd(mk['totalNetUsd'])}**; APR on capital "
+                 f"**{(f'{apr:+.2f}%' if apr is not None else 'n/a (under 1h of history)')}**")
+        L.append(f"- **Round trips:** {mk['roundTrips']} (avg net "
+                 f"{(_fmt_usd(mk['avgNetPerTripUsd']) + ' / ' + _fmt_pct(mk['avgNetPerTripPct'])) if mk['roundTrips'] else 'n/a'}); "
+                 f"asks filled {mk['asksFilled']}/{mk['asksPosted']}, closing bids filled {mk['bidsFilled']}/{mk['bidsPosted']}, "
+                 f"taker entries {mk['takerEntries']}")
+        L.append(f"- **Adverse selection** (fair at hedge vs our ask, + = price kept rising): "
+                 f"{_fmt_pct(mk['adverseSelectionPct'])}; **hedge lag** (token price paid vs when the ask was posted): "
+                 f"{_fmt_pct(mk['hedgeLagPct'])}")
+        L.append(f"- **Capital:** ${mk['capitalUsd']:,.0f} (max notional + short margin); open {mk['openCount']} "
+                 f"(${mk['openNotionalUsd']:,.0f} notional), {mk['days']:.2f} days since the first maker run")
+        mp = (scan or {}).get("makerPlan") or {}
+        if mp:
+            L.append(f"- **This run:** quoting {mp.get('quoting', 'n/a')}; offset {mp.get('offsetPct')}%; delta "
+                     f"{_fmt_usd(mp.get('deltaUsd'))}; filled {', '.join(mp.get('filled') or []) or 'none'}; hedged "
+                     f"{', '.join(mp.get('hedged') or []) or 'none'}; closed {', '.join(mp.get('closed') or []) or 'none'}; "
+                     f"taken {', '.join(mp.get('taken') or []) or 'none'}"
+                     + (f"; **kill switch: {mp['kill']}**" if mp.get("kill") else ""))
+            if mp.get("posted"):
+                L.append("- **Quotes resting until the next run:** " + ", ".join(mp["posted"][:12]))
+            if mp.get("blocks"):
+                L.append("- **Why markets were not quoted:** " + ", ".join(f"{k} {v}" for k, v in sorted(mp["blocks"].items())))
+        L.append("- Paper fills: a quote fills only if HL 1m candles traded through it by a tick before the next run; "
+                 "the token hedge is priced at the next run's executable quote. A real maker bot re-quotes within seconds.")
+        if mk.get("positions"):
+            L.append("")
+            L.append("| ID | Pair | Kind | Status | Short px | Shares | Token px | Cover px | Funding | Fees+gas | Net | Exit |")
+            L.append("| :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |")
+            for p in sorted(mk["positions"], key=lambda x: (x["status"] == "CLOSED", -x["id"]))[:25]:
+                fg = float(p.get("short_fee_usd") or 0) + float(p.get("cover_fee_usd") or 0) + \
+                    float(p.get("hedge_gas_usd") or 0) + float(p.get("sell_gas_usd") or 0)
+                hpx = f"{float(p['hedge_px']):,.4f}" if p.get("hedge_px") else "n/a"
+                cpx = f"{float(p['cover_px']):,.4f}" if p.get("cover_px") else "n/a"
+                net = _fmt_usd(p.get("realized_pnl_usd")) if p["status"] == "CLOSED" else "open"
+                L.append(f"| #{p['id']} | {p['symbol']} / {p['hl_coin']} | {p['entry_kind']} | {p['status']} | "
+                         f"{float(p['short_px']):,.4f} | {float(p['short_qty']):.4f} | {hpx} | {cpx} | "
+                         f"{_fmt_usd(p.get('funding_usd'))} | {_fmt_usd(-fg)} | {net} | {p.get('exit_reason') or ''} |")
 
     if car and (car.get("positions") or mode == "carry"):
         t = car["totals"]
@@ -348,6 +410,15 @@ def write_reports(data: Path, run_start: datetime, ok: bool, err: str, dur: floa
     note = err.replace("|", "/")[:160] if status != "OK" else event
     ct = (car or {}).get("totals") or {}
     apr = (car or {}).get("aprOnCapitalPct")
+    if mode == "maker" and mk:
+        mt = mk["totals"]
+        car = car or {"totals": {}}
+        ct = {"fundingUsd": mt["funding"], "feesUsd": mt["fees"] + mt["gas"], "spotPnlUsd": mt["token"],
+              "perpPnlUsd": mt["perp"], "netUsd": mk["totalNetUsd"]}
+        apr = mk.get("aprOnCapitalPct")
+        opened = int(mk.get("openedThisRun") or 0) + opened
+        closed = int(mk.get("closedThisRun") or 0) + closed
+        n_open = (n_open or 0) + int(mk.get("openCount") or 0)
     vals = [
         run_start.strftime('%H:%M'), status, mode, str(scan['quoted']) if scan else 'n/a',
         _fmt_pct(best['netEntryPct']) if best else 'n/a', best['symbol'] + ' ' + best['hlCoin'] if best else 'n/a',

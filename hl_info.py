@@ -40,8 +40,9 @@ from typing import Any, Callable, Iterable
 
 HL_INFO_URL = "https://api.hyperliquid.xyz/info"
 
-# Hyperliquid core perp taker fee at tier 0 (no staking/referral discount)
+# Hyperliquid core perp taker / maker fees at tier 0 (no staking/referral discount)
 HL_CORE_TAKER_BPS = 4.5
+HL_CORE_MAKER_BPS = 1.5
 GROWTH_MODE_MULTIPLIER = 0.1
 # Conservative default if per-asset fee data is unavailable (standard HIP-3, scale 1.0)
 HL_XYZ_STANDARD_TAKER_BPS = 9.0
@@ -92,6 +93,26 @@ def hip3_taker_bps(
     if growth_mode:
         fee *= GROWTH_MODE_MULTIPLIER
     return round(fee, 4)
+
+
+def hip3_maker_bps(growth_mode: bool, deployer_fee_scale: float | None = 1.0,
+                   core_maker_bps: float = HL_CORE_MAKER_BPS) -> float:
+    """
+    All-in HIP-3 MAKER fee in bps: the same deployer-scale and growth-mode
+    multipliers as the taker fee, applied to the tier-0 core maker fee (1.5 bps).
+    trade.xyz (scale 1.0): 3.0 bps standard, 0.3 bps in growth mode. Tier-0
+    accounts get no rebate (rebates need >0.5% of 14d maker volume share, and
+    growth mode cuts them by 90% too).
+    """
+    return hip3_taker_bps(growth_mode, deployer_fee_scale, core_taker_bps=core_maker_bps)
+
+
+def select_hl_maker_bps(asset_meta: dict[str, Any] | None) -> tuple[float, str]:
+    """(maker bps, source) for one market; conservative standard 3.0 bps without data."""
+    if not asset_meta:
+        return hip3_maker_bps(False, 1.0), "default"
+    growth = is_growth_mode(asset_meta)
+    return hip3_maker_bps(growth, asset_meta.get("deployerFeeScale")), ("growth" if growth else "standard")
 
 
 def select_hl_taker_bps(
