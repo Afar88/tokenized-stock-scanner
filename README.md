@@ -164,6 +164,37 @@ If every executable source fails for a token, the route is priced from the DexSc
 ### Real-World Catch from Live Quote Verification
 During US market hours on Dec 28, 2026, raw DexScreener mid-prices showed phantom positive spreads on `MUon` (`$731.62`), `NVDAon` (`$139.65`), and `GOOGLx` (`$288.16`). Stage 1 executable verification immediately caught that real buy quotes were **$746.29** (KyberSwap `MUon`), **$141.65** (KyberSwap `NVDAon`), and **$290.06** (Jupiter `GOOGLx`)—all *losses* vs Hyperliquid `l2Book` shorts—so the paper trader logged them and refused to open a single losing trade.
 
+## Paper trading (automatic)
+
+A GitHub Actions workflow, [`.github/workflows/paper-trade.yml`](./.github/workflows/paper-trade.yml), runs the paper trader on its own. It is **paper only**: no keys, no secrets, and live trading stays disabled (the runner never sets `LIVE_TRADING_ENABLED`, and strips it if present).
+
+**What runs, every 15 minutes** (`cron: */15 * * * *`, plus a manual button):
+
+1. Restore the SQLite ledger (`paper_trades.db`) and the JSONL audit log (`events.jsonl`) from the `paper-data` branch. On the very first run the branch does not exist, so a fresh ledger starts with the default $5,000 reserve.
+2. Run one cycle of [`ci/paper_run.py`](./ci/paper_run.py), which calls `scanner.py --paper --db … --event-log …` with the defaults (`--rank-by executable`, `--max-quotes 60`, `--min-net 0.15`, 1x leverage, $1,000 size). That single pass quotes every eligible route, marks open positions to market (funding accrual, Margin Guard top-up / trim, exits), then opens new paper positions that clear the gates.
+3. Write `reports/latest.md` (the last run in full: routes quoted, best executable entry net, top routes, open positions, PnL, recent ledger events) and append one row to `reports/YYYY-MM-DD.md` (UTC day: time, status, routes quoted, best executable net, entries opened, open positions, paper PnL).
+4. Save everything back to `paper-data`.
+
+Runs never overlap (`concurrency: paper-trade`) and each is capped at 12 minutes. A scan that fails (an API outage, a timeout, a crash) does **not** fail the workflow: the run is logged as `ERROR` or `NO_DATA` with the reason in both reports, and the next run tries again.
+
+**Where the results live:** the [`paper-data`](https://github.com/Afar88/tokenized-stock-scanner/tree/paper-data) branch, starting with [`reports/latest.md`](https://github.com/Afar88/tokenized-stock-scanner/blob/paper-data/reports/latest.md). Download `paper_trades.db` from that branch and run `python3 scanner.py --paper-report --db paper_trades.db` for the full ledger view.
+
+- `paper-data` is a **snapshot, not a history**: each run replaces the branch with one fresh commit, so the repo does not grow by a new database copy every 15 minutes. The per-run history is the daily report files.
+- To keep the database small, skipped signals (routes that did not qualify) are kept for 24 hours; opened trades, positions and ledger events are kept forever. Routine `REJECTED` lines in `events.jsonl` are capped at the latest 1,500. Raw scan snapshots are not stored.
+- If someone else updates `paper-data` while a run is in flight, the run does not overwrite it: it keeps the newer data, adds its report row marked "ledger not saved (push conflict)", and retries the push.
+
+**Run it now:** Actions tab → **Paper trade** → **Run workflow** (branch `main`). Or with the CLI: `gh workflow run paper-trade.yml`.
+
+**Stop it:** Actions tab → **Paper trade** → `…` → **Disable workflow** (or `gh workflow disable paper-trade.yml`). Enable it again the same way. The ledger on `paper-data` is kept; delete that branch to start over from a fresh ledger.
+
+**Things to know:**
+
+- GitHub runs schedules on a best-effort basis: runs can start late (often 5–30 minutes at busy times, especially near the top of the hour) or be skipped. Expect fewer than 96 runs a day.
+- GitHub disables scheduled workflows in a public repo after **60 days without repository activity**. GitHub does not say whether bot pushes to a non-default branch like `paper-data` count, so do not rely on them. Instead, once every 30 days a run calls the "enable workflow" API on itself (a no-op when it is already enabled, no commits made), which is the common way to keep a schedule alive. If GitHub still disables it, re-enable it from the Actions tab.
+- The quote APIs (KyberSwap, Jupiter Lite, Velora, LI.FI, DexScreener, Hyperliquid) are called from GitHub's shared runner IPs, which can be rate limited or blocked more often than a home connection. The fallback chain handles some of this; a run where nothing could be quoted shows up as `NO_DATA`.
+- During an outage, open positions keep their last known prices and funding rate until data comes back.
+- Scheduled runs use GitHub Actions minutes; public repositories run on standard GitHub-hosted runners for free.
+
 ## Interactive Dashboard (`index.html`)
 
 Open [`index.html`](./index.html) directly in any browser (or serve it via GitHub Pages). It includes:

@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+"""One unattended paper-trading cycle for GitHub Actions (stdlib only).
+
+Runs `scanner.py --paper` once against the SQLite ledger in --data-dir
+(scan -> executable quotes -> mark-to-market / funding / margin guard / exits
+-> paper entries), prunes the ledger and event log so they stay small, and
+writes markdown reports:
+
+  <data-dir>/reports/latest.md       full summary of the last run
+  <data-dir>/reports/YYYY-MM-DD.md   one table row per run (UTC day)
+
+A failed scan (API outage, timeout, crash) never fails the job: the error is
+written into the reports and the script exits 0, so the next scheduled run
+just tries again. Live trading is never enabled here.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO))
+
+SKIPPED_SIGNAL_RETENTION_HOURS = 24   # SKIP rows in `signals` older than this are deleted
+MAX_REJECTED_EVENT_LINES = 1500       # cap on routine REJECTED lines kept in events.jsonl
+SCAN_TIMEOUT_S = 540                  # job timeout is 12 min; leave room to save data
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _fmt_usd(x: float | None) -> str:
+    return "n/a" if x is None else f"${x:+,.2f}"
+
+
+def _fmt_pct(x: float | None) -> str:
+    return "n/a" if x is None else f"{x:+.3f}%"
+
+
+def run_scanner(data: Path, snap_path: Path, extra: list[str]) -> tuple[bool, str, float]:
+    env = dict(os.environ)
+    env.pop("LIVE_TRADING_ENABLED", None)  # paper only, always
+    cmd = [
+        sys.executable, str(REPO / "scanner.py"), "--paper",
+        "--db", str(data / "paper_trades.db"),
+        "--event-log", str(data / "events.jsonl"),
+        "--out", str(snap_path),
+        *extra,
+    ]
+    print("+", " ".join(cmd), flush=True)
+    t0 = time.monotonic()
+    try:
+        proc = subprocess.run(cmd, cwd=str(REPO), env=env, capture_output=True, text=True, timeout=SCAN_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return False, f"scanner timed out after {SCAN_TIMEOUT_S}s", time.monotonic() - t0
+    dt = time.monotonic() - t0
+    sys.stdout.write(proc.stdout[-20000:])
+    if proc.stderr:
+        sys.stderr.write(proc.stderr[-20000:])
+    if proc.returncode != 0:
+        tail = [ln for ln in proc.stderr.strip().splitlines() if ln.strip()]
+        msg = tail[-1] if tail else f"exit code {proc.returncode}"
+        return False, f"scanner exited {proc.returncode}: {msg[:300]}", dt
+    if not snap_path.exists():
+        return False, "scanner finished but wrote no snapshot", dt
+    return True, "", dt
+
+
+def prune_db(db: Path) -> None:
+    if not db.exists():
+        return
+    cutoff = (_now() - timedelta(hours=SKIPPED_SIGNAL_RETENTION_HOURS)).isoformat()
+    con = sqlite3.connect(str(db))
+    try:
+        con.execute("DELETE FROM signals WHERE action_taken LIKE 'SKIP%' AND ts < ?", (cutoff,))
+        con.commit()
+        con.execute("VACUUM")
+    except sqlite3.Error as exc:
+        print(f"warning: prune failed: {exc}", file=sys.stderr)
+    finally:
+        con.close()
+
+
+def prune_event_log(path: Path) -> None:
+    if not path.exists():
+        return
+    lines = path.read_text(encoding="utf-8").splitlines()
+    rejected_idx = [i for i, ln in enumerate(lines) if '"event": "REJECTED"' in ln]
+    drop = set(rejected_idx[:-MAX_REJECTED_EVENT_LINES]) if len(rejected_idx) > MAX_REJECTED_EVENT_LINES else set()
+    if drop:
+        kept = [ln for i, ln in enumerate(lines) if i not in drop]
+        path.write_text("\n".join(kept) + "\n", encoding="utf-8")
+
+
+def ledger_summary(db: Path, run_start: datetime) -> dict:
+    from paper_trader import PaperTrader
+
+    pt = PaperTrader(db_path=db)
+    try:
+        rep = pt.get_report()
+        start = run_start.isoformat()
+        rep["openedThisRun"] = [dict(r) for r in pt.conn.execute(
+            "SELECT id, symbol, hl_coin, size_usd, leverage, entry_spread_pct FROM positions WHERE opened_at >= ?", (start,))]
+        rep["closedThisRun"] = [dict(r) for r in pt.conn.execute(
+            "SELECT id, symbol, hl_coin, realized_pnl_usd, exit_reason, status FROM positions WHERE closed_at >= ?", (start,))]
+    finally:
+        pt.close()
+    return rep
+
+
+def scan_summary(snap: dict) -> dict:
+    verified = snap.get("verifiedQuotes") or []
+    qs = snap.get("quoteStats") or {}
+    execs = [r for r in verified if r.get("executable") and r.get("netEntryPct") is not None]
+    execs.sort(key=lambda r: float(r["netEntryPct"]), reverse=True)
+    best = execs[0] if execs else None
+    return {
+        "quoted": qs.get("quoted", len(verified)),
+        "eligible": qs.get("eligible"),
+        "executable": qs.get("executable", len(execs)),
+        "nonExecutable": qs.get("nonExecutable"),
+        "hlBookFailures": qs.get("hlBookFailures"),
+        "sourcesByChain": qs.get("sourcesByChain") or {},
+        "fallbacks": len(qs.get("fallbacks") or []),
+        "passedGates": sum(1 for r in verified if not r.get("skipReason")),
+        "best": best,
+        "top": execs[:5],
+        "regime": (best or {}).get("regime"),
+        "hlMarkets": len(snap.get("hyperliquid") or {}),
+        "pools": sum(len(t.get("pools") or []) for t in (snap.get("tickers") or {}).values()),
+        "excludedReasons": qs.get("excludedReasons") or {},
+    }
+
+
+def route_label(r: dict) -> str:
+    return f"{r.get('symbol')} ({r.get('chain')}) vs {r.get('hlCoin')} via {r.get('quoteSource')}"
+
+
+def write_reports(data: Path, run_start: datetime, ok: bool, err: str, dur: float,
+                  scan: dict | None, led: dict | None, min_net: float, event: str) -> str:
+    rdir = data / "reports"
+    rdir.mkdir(parents=True, exist_ok=True)
+    ts = run_start.strftime("%Y-%m-%d %H:%M UTC")
+    status = "OK" if ok else "ERROR"
+    if ok and scan and not scan["quoted"]:
+        status = "NO_DATA"
+        err = (f"no routes quoted: {scan['hlMarkets']} HL markets and {scan['pools']} DEX pools came back "
+               f"(excluded: {scan['excludedReasons'] or 'none'}); likely a DexScreener/Hyperliquid outage or block")
+    best = (scan or {}).get("best")
+    n_open = len(led["openPositions"]) if led else None
+    opened = len(led["openedThisRun"]) if led else 0
+    closed = len(led["closedThisRun"]) if led else 0
+    upnl = led["totalUnrealizedPnlUsd"] if led else None
+    rpnl = led["totalRealizedPnlUsd"] if led else None
+
+    L: list[str] = []
+    L.append("# Paper trading: latest run\n")
+    L.append(f"- **Run:** {ts} ({event}), status **{status}**, scan took {dur:.0f}s")
+    if status != "OK":
+        L.append(f"- **Error:** `{err}`. No new entries were taken from this run; the next scheduled run retries.")
+    L.append("- **Mode:** paper only (dry run). Live trading is disabled.")
+    if scan:
+        L.append(f"- **Routes quoted:** {scan['quoted']} of {scan['eligible']} eligible; executable {scan['executable']}, "
+                 f"non-executable {scan['nonExecutable']}, HL book failures {scan['hlBookFailures']}, fallbacks used {scan['fallbacks']}")
+        if best:
+            L.append(f"- **Best executable entry net:** {_fmt_pct(best['netEntryPct'])} on {route_label(best)} "
+                     f"(total edge {_fmt_pct(best.get('totalEdgePct'))}); entry threshold is {min_net:+.2f}%")
+        L.append(f"- **Market regime:** {scan['regime'] or 'n/a'}")
+    if led:
+        L.append(f"- **Entries opened this run:** {opened}; positions closed this run: {closed}")
+        L.append(f"- **Open positions:** {n_open}; unrealized PnL {_fmt_usd(upnl)}; realized PnL {_fmt_usd(rpnl)} "
+                 f"over {led['closedTrades']} closed trades (win rate {led['winRatePct']:.1f}%, liquidations {led['liquidations']})")
+        L.append(f"- **Idle reserve:** ${led['reserveUsd']:,.2f}; funding accrued on closed trades {_fmt_usd(led['totalFundingAccruedUsd'])}")
+
+    if scan and scan["top"]:
+        L.append("\n## Top executable routes\n")
+        L.append("| Route | Buy px | HL short VWAP | Entry net | Funding APR (7d median) | Total edge | Gate |")
+        L.append("| :--- | ---: | ---: | ---: | ---: | ---: | :--- |")
+        for r in scan["top"]:
+            gate = r.get("skipReason") or "pass"
+            L.append(f"| {route_label(r)} | ${float(r.get('buyPx') or 0):,.4f} | ${float(r.get('hlShortVwap') or 0):,.4f} | "
+                     f"{_fmt_pct(r.get('netEntryPct'))} | {float(r.get('fundingAprPct') or 0):+.2f}% | {_fmt_pct(r.get('totalEdgePct'))} | {gate} |")
+
+    if led and led["openPositions"]:
+        L.append("\n## Open paper positions\n")
+        L.append("| ID | Pair | Size | Lev | Liq est | Dist to liq | Margin | Funding accrued | uPnL | Opened |")
+        L.append("| :--- | :--- | ---: | ---: | ---: | ---: | :--- | ---: | ---: | :--- |")
+        for p in led["openPositions"]:
+            L.append(f"| #{p['id']} | {p['symbol']} / {p['hl_coin']} | ${p['size_usd']:,.0f} | {p['leverage']:.1f}x | "
+                     f"${p['liq_price_est']:,.2f} | {p['dist_to_liq_pct']:.1f}% | {p['margin_status']} | "
+                     f"{_fmt_usd(p['funding_accrued_usd'])} | {_fmt_usd(p['unrealized_pnl_usd'])} | {p['opened_at'][:16]} |")
+
+    if led and led["recentEvents"]:
+        L.append("\n## Recent ledger events\n")
+        for e in led["recentEvents"][:8]:
+            L.append(f"- `{e['ts'][:16]}` {e['event_type']} {e['ticker'] or ''}: {e['detail']}")
+
+    L.append("\nPer-run history for the day is in `reports/YYYY-MM-DD.md` (UTC). Not financial advice.")
+    (rdir / "latest.md").write_text("\n".join(L) + "\n", encoding="utf-8")
+
+    daily = rdir / f"{run_start.strftime('%Y-%m-%d')}.md"
+    if not daily.exists():
+        daily.write_text(
+            f"# Paper trading runs, {run_start.strftime('%Y-%m-%d')} (UTC)\n\n"
+            "| Time (UTC) | Status | Routes quoted | Best executable net | Best route | Opened | Closed | Open positions | Unrealized PnL | Realized PnL | Note |\n"
+            "| :--- | :--- | ---: | ---: | :--- | ---: | ---: | ---: | ---: | ---: | :--- |\n",
+            encoding="utf-8",
+        )
+    note = err.replace("|", "/")[:160] if status != "OK" else event
+    row = (f"| {run_start.strftime('%H:%M')} | {status} | {scan['quoted'] if scan else 'n/a'} | "
+           f"{_fmt_pct(best['netEntryPct']) if best else 'n/a'} | {best['symbol'] + ' ' + best['hlCoin'] if best else 'n/a'} | "
+           f"{opened if led else 'n/a'} | {closed if led else 'n/a'} | {n_open if led else 'n/a'} | {_fmt_usd(upnl)} | {_fmt_usd(rpnl)} | {note} |")
+    with daily.open("a", encoding="utf-8") as fh:
+        fh.write(row + "\n")
+    return row
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--data-dir", default="paper-data")
+    ap.add_argument("--min-net", type=float, default=0.15)
+    ap.add_argument("--row-out", default="", help="Also write the daily report row to this file (used on push conflicts)")
+    args, extra = ap.parse_known_args()
+
+    if os.environ.get("LIVE_TRADING_ENABLED"):
+        print("LIVE_TRADING_ENABLED is set in the environment; it is removed for this paper run.", file=sys.stderr)
+
+    data = Path(args.data_dir).resolve()
+    data.mkdir(parents=True, exist_ok=True)
+    snap_path = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "paper_snapshot.json"
+    snap_path.unlink(missing_ok=True)
+    run_start = _now()
+    event = os.environ.get("GITHUB_EVENT_NAME", "manual")
+
+    ok, err, dur = False, "", 0.0
+    scan = led = None
+    try:
+        ok, err, dur = run_scanner(data, snap_path, ["--min-net", str(args.min_net), *extra])
+        if ok:
+            scan = scan_summary(json.loads(snap_path.read_text(encoding="utf-8")))
+    except Exception as exc:  # never fail the workflow on a scan problem
+        ok, err = False, f"{type(exc).__name__}: {exc}"[:300]
+    try:
+        prune_db(data / "paper_trades.db")
+        prune_event_log(data / "events.jsonl")
+        led = ledger_summary(data / "paper_trades.db", run_start)
+    except Exception as exc:
+        err = (err + "; " if err else "") + f"ledger read failed: {type(exc).__name__}: {exc}"[:200]
+        ok = False
+    row = write_reports(data, run_start, ok, err, dur, scan, led, args.min_net, event)
+    if args.row_out:
+        Path(args.row_out).write_text(row + "\n", encoding="utf-8")
+    print(f"\nreport row: {row}")
+    snap_path.unlink(missing_ok=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
