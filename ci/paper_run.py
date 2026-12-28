@@ -80,7 +80,9 @@ def prune_db(db: Path) -> None:
     cutoff = (_now() - timedelta(hours=SKIPPED_SIGNAL_RETENTION_HOURS)).isoformat()
     con = sqlite3.connect(str(db))
     try:
-        con.execute("DELETE FROM signals WHERE action_taken LIKE 'SKIP%' AND ts < ?", (cutoff,))
+        # Routine skips are pruned; hedge rollbacks (SKIP:HL_HEDGE_FAILED) are kept for review
+        con.execute("DELETE FROM signals WHERE action_taken LIKE 'SKIP%' "
+                    "AND action_taken NOT LIKE 'SKIP:HL_HEDGE_FAILED%' AND ts < ?", (cutoff,))
         con.commit()
         con.execute("VACUUM")
     except sqlite3.Error as exc:
@@ -137,6 +139,12 @@ def scan_summary(snap: dict) -> dict:
         "hlMarkets": len(snap.get("hyperliquid") or {}),
         "pools": sum(len(t.get("pools") or []) for t in (snap.get("tickers") or {}).values()),
         "excludedReasons": qs.get("excludedReasons") or {},
+        "riskStats": snap.get("riskStats") or {},
+        "entryStats": snap.get("entryStats") or {},
+        "session": snap.get("session") or {},
+        "multipliers": snap.get("multipliers") or {},
+        "multiplierChanges": snap.get("multiplierChanges") or {},
+        "positionActions": snap.get("positionActions") or [],
     }
 
 
@@ -174,6 +182,31 @@ def write_reports(data: Path, run_start: datetime, ok: bool, err: str, dur: floa
             L.append(f"- **Best executable entry net:** {_fmt_pct(best['netEntryPct'])} on {route_label(best)} "
                      f"(total edge {_fmt_pct(best.get('totalEdgePct'))}); entry threshold is {min_net:+.2f}%")
         L.append(f"- **Market regime:** {scan['regime'] or 'n/a'}")
+        ses = scan.get("session") or {}
+        if ses:
+            bits = [f"trade.xyz session `{ses.get('session')}`"]
+            if ses.get("restrictReason"):
+                bits.append(f"leverage capped ({ses['restrictReason']})")
+            if ses.get("internalReason"):
+                bits.append(f"no new entries ({ses['internalReason']})")
+            if not ses.get("calendarOk", True):
+                bits.append("holiday calendar unavailable (entries blocked)")
+            L.append("- **Session:** " + ", ".join(bits))
+        rs = scan.get("riskStats") or {}
+        if rs:
+            rb = ", ".join(f"{k} {v}" for k, v in (rs.get("ruleBlocks") or {}).items()) or "none"
+            L.append(f"- **Risk rules (routes blocked, any reason):** {rb}; awaiting 2nd-run confirmation: {rs.get('awaitingConfirmation', 0)}")
+        es = scan.get("entryStats") or {}
+        if es.get("executorRejects"):
+            L.append("- **Executor rejects:** " + ", ".join(f"{k} {v}" for k, v in es["executorRejects"].items()))
+        mults = scan.get("multipliers") or {}
+        if mults:
+            unknown = sorted(v["symbol"] for v in mults.values() if v.get("multiplier") is None)
+            fb = sorted(v["symbol"] for v in mults.values() if "MULTIPLIER_FALLBACK" in (v.get("flags") or []))
+            L.append(f"- **Share multipliers:** {sum(1 for v in mults.values() if v.get('multiplier'))}/{len(mults)} read"
+                     f"{'; unknown (entry blocked): ' + ', '.join(unknown) if unknown else ''}"
+                     f"{'; tokens.json fallback: ' + ', '.join(fb) if fb else ''}"
+                     f"{'; changed since last run: ' + str(len(scan['multiplierChanges'])) if scan.get('multiplierChanges') else ''}")
     if led:
         L.append(f"- **Entries opened this run:** {opened}; positions closed this run: {closed}")
         L.append(f"- **Open positions:** {n_open}; unrealized PnL {_fmt_usd(upnl)}; realized PnL {_fmt_usd(rpnl)} "
@@ -182,11 +215,14 @@ def write_reports(data: Path, run_start: datetime, ok: bool, err: str, dur: floa
 
     if scan and scan["top"]:
         L.append("\n## Top executable routes\n")
-        L.append("| Route | Buy px | HL short VWAP | Entry net | Funding APR (7d median) | Total edge | Gate |")
-        L.append("| :--- | ---: | ---: | ---: | ---: | ---: | :--- |")
+        L.append("| Route | Multiplier | Buy px / share | HL short VWAP | Entry net | Funding APR (7d, conservative) | Total edge | Gate |")
+        L.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |")
         for r in scan["top"]:
             gate = r.get("skipReason") or "pass"
-            L.append(f"| {route_label(r)} | ${float(r.get('buyPx') or 0):,.4f} | ${float(r.get('hlShortVwap') or 0):,.4f} | "
+            if r.get("riskBlocks") and len(r["riskBlocks"]) > 1:
+                gate += " (+" + ", ".join(r["riskBlocks"][1:]) + ")"
+            L.append(f"| {route_label(r)} | {float(r.get('multiplier') or 1):.5f} | ${float(r.get('buyPx') or 0):,.4f} | "
+                     f"${float(r.get('hlShortVwap') or 0):,.4f} | "
                      f"{_fmt_pct(r.get('netEntryPct'))} | {float(r.get('fundingAprPct') or 0):+.2f}% | {_fmt_pct(r.get('totalEdgePct'))} | {gate} |")
 
     if led and led["openPositions"]:
