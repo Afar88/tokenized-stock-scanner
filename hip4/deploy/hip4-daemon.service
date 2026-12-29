@@ -1,7 +1,7 @@
 # HIP-4 PAPER market-maker daemon (public data only: no wallet, no keys, no real orders).
 # Installed by hip4/deploy/install.sh to /etc/systemd/system/hip4-daemon.service.
 #   journalctl -u hip4-daemon -f        follow the log (a health line every minute)
-#   sudo systemctl restart hip4-daemon  after a git pull
+#   sudo systemctl restart hip4-daemon  after  sudo -u ubuntu git -C /opt/hip4 pull
 [Unit]
 Description=HIP-4 paper market-maker daemon (paper only)
 After=network-online.target

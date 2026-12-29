@@ -52,7 +52,7 @@ Or: Actions -> **HIP-4 paper market-maker** -> Run workflow (branch `main`).
 print). On an Ubuntu server with the repo at `/opt/hip4`:
 
 ```
-cd /opt/hip4 && sudo git pull && sudo bash hip4/deploy/install.sh
+sudo -u ubuntu git -C /opt/hip4 pull && sudo bash /opt/hip4/hip4/deploy/install.sh
 journalctl -u hip4-daemon -f
 ```
 

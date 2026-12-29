@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install / update the HIP-4 paper daemon on an Ubuntu server (tested for Ubuntu 24.04, python3 only).
 #
-#   cd /opt/hip4 && sudo git pull && sudo bash hip4/deploy/install.sh [--force-restore]
+#   sudo -u ubuntu git -C /opt/hip4 pull && sudo bash /opt/hip4/hip4/deploy/install.sh [--force-restore]
 #   sudo bash hip4/deploy/install.sh --refresh-secrets    only restart, so new/rotated SSM secrets are fetched
 #
 # 1. creates the venv /opt/hip4/.venv if needed (stdlib only; installs hip4/requirements-daemon.txt if present)

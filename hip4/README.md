@@ -349,13 +349,22 @@ every guard and the ledger schema are the batch run's). Python 3 standard librar
   1.0 (others stay 6h); the exit guard's 3c step is measured from an anchor refreshed at most every
   `exit_step_interval_sec` (600 s), so a closing quote moves at most 3c more aggressive per 10 min, not per tick.
   Under 30 min to expiry the exit guard is off as before, and the daily cutoff still stops all quotes 60 min before expiry.
-- **Health:** one log line a minute (websocket state, ticks, saves, errors, markets, quotes, equity, REST calls,
-  last push). `SIGTERM`/`SIGINT` finish the current tick, close the websocket, try a last push and exit 0.
+- **Expired markets leave the websocket.** The moment a watched market passes its expiry (checked on every loop
+  pass, not only at the 5-min selection) its YES/NO coins (and its perp, unless another live market uses it) are
+  unsubscribed and never resubscribed, also after a reconnect; a held position stays tracked for settlement over REST,
+  and its `l2Book` is no longer re-read (Hyperliquid answers HTTP 500 after expiry and closes a socket that streams it).
+- **Websocket flapping.** A connection that closes within 60 s is a flap. From the 3rd flap in a row the reconnect
+  delay backs off 1, 2, 4 ... capped at 30 s, and the manager probes: one 3 s window with no subscriptions (a close
+  then blames nothing), then the subscriptions in batches 3 s apart, bisecting any batch followed by a close; a
+  single subscription that closes the socket is quarantined for 30 min and logged (`websocket quarantined ...`).
+  Tunable with `daemon_ws_*` in `DAEMON_DEFAULTS`.
+- **Health:** one log line a minute (websocket state, `quarantined=N`, `expired=N`, ticks, saves, errors, markets,
+  quotes, equity, REST calls, last push). `SIGTERM`/`SIGINT` finish the current tick, close the websocket, try a last push and exit 0.
 
 Install (EC2 Ubuntu 24.04, repo cloned at `/opt/hip4`):
 
 ```
-cd /opt/hip4 && sudo git pull && sudo bash hip4/deploy/install.sh
+sudo -u ubuntu git -C /opt/hip4 pull && sudo bash /opt/hip4/hip4/deploy/install.sh
 journalctl -u hip4-daemon -f
 ```
 
@@ -364,8 +373,10 @@ template if missing, restores the latest ledger + reports from the public `hip4-
 (skipped when a ledger is already there; `--force-restore` replaces it), installs the AWS CLI if missing (snap
 `aws-cli`, else apt `awscli`), installs a root-owned copy of `fetch_secrets.sh` at `/usr/local/lib/hip4/`, installs
 `hip4-daemon.service` (`Restart=always`, user `ubuntu`) and enables and starts it.
-Update: `cd /opt/hip4 && sudo git pull && sudo bash hip4/deploy/install.sh` (or just `sudo systemctl restart hip4-daemon`
+Update: `sudo -u ubuntu git -C /opt/hip4 pull && sudo bash /opt/hip4/hip4/deploy/install.sh` (or just `sudo systemctl restart hip4-daemon`
 when only Python files changed).
+Pull as `ubuntu` (the repo owner), never with plain `sudo git pull`: root-owned files in `.git` break the daemon's
+own pushes to `hip4-data`. If an earlier root pull already happened, run `sudo chown -R ubuntu:ubuntu /opt/hip4` once.
 One-off check without the websocket: `HIP4_DATA_DIR=$HOME/hip4-check /opt/hip4/.venv/bin/python hip4/daemon.py --once`
 (paths come from the environment: `HIP4_DATA_DIR`, `HIP4_CONFIG`, `HIP4_REPO_DIR`; they must sit under /var/lib, /opt, /srv, /home, /etc or the repo).
 
