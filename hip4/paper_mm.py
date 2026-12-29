@@ -7,12 +7,14 @@ keys, signs nothing and never sends an order. Every quote and fill is pretend.
     python3 hip4/paper_mm.py --data-dir hip4-data [--config my.json]
 
 Each run (meant for every ~10 minutes):
-  1. checks the quotes left resting by the last run against public trades printed since
-     (fill only when a later print goes THROUGH our price, at most half its size)
+  1. checks the paper quotes still resting against public trades printed after each quote was first
+     placed and not counted by an earlier run (fill only when a print goes THROUGH our price, at most
+     half its size)
   2. settles positions whose market has expired
   3. marks inventory, updates equity and the 20% drawdown pause
-  4. cancels the old quotes and, unless paused / stale / past the expiry cutoff,
-     posts fresh ones in one market (crypto daily SOL > ETH > BTC, then stock/index binaries)
+  4. unless paused / stale / past the expiry cutoff, works up to max_markets markets (held ones first,
+     then crypto daily SOL > ETH > BTC, then stock/index binaries): a resting quote whose price is still
+     within requote_tolerance is kept (with its remaining size), the rest are cancelled and re-placed
   5. writes hip4_paper.sqlite, events.jsonl, reports/latest.md and reports/YYYY-MM-DD.md
 """
 from __future__ import annotations
@@ -50,6 +52,8 @@ CREATE TABLE IF NOT EXISTS positions(outcome INTEGER PRIMARY KEY, side TEXT, qty
 CREATE TABLE IF NOT EXISTS settlements(id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INT, ts REAL, outcome INT,
   yes_settle REAL, settle_px REAL, source TEXT, side TEXT, qty INT, avg REAL, payout REAL, fee REAL, realized REAL);
 CREATE TABLE IF NOT EXISTS skips(run_id INT, ts REAL, outcome INT, reason TEXT);
+CREATE TABLE IF NOT EXISTS run_markets(run_id INT, ts REAL, outcome INT, name TEXT, state TEXT, fair REAL,
+  book_bid REAL, book_ask REAL, quotes TEXT, position TEXT, exposure REAL, reserved REAL, note TEXT);
 CREATE TABLE IF NOT EXISTS marks(run_id INT, ts REAL, outcome INT, S REAL, sigma_realized REAL, sigma_implied REAL,
   sigma REAL, fair REAL, lo REAL, hi REAL, book_bid REAL, book_ask REAL, mid REAL, width REAL, fee_mult REAL);
 """
@@ -117,6 +121,21 @@ class Ledger:
     def __init__(self, path):
         self.db = sqlite3.connect(path)
         self.db.executescript(SCHEMA)
+        self.migrate()
+
+    # columns added after the first ledgers were written (2026-12-29); old ledgers get them on open
+    MIGRATIONS = {"runs": [("markets", "TEXT"), ("quotes_kept", "INT")],
+                  "orders": [("kept_runs", "INT DEFAULT 0"), ("last_run_id", "INT")]}
+
+    def migrate(self):
+        for table, cols in self.MIGRATIONS.items():
+            have = {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
+            for name, typ in cols:
+                if name not in have:
+                    self.db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {typ}")
+        if self.get("schema_version", 1) < 2:
+            self.put("schema_version", 2)
+        self.db.commit()
 
     def get(self, k, default=None):
         r = self.db.execute("SELECT value FROM state WHERE key=?", (k,)).fetchone()
@@ -208,19 +227,22 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
             vol[c] = float(x.get("dayNtlVlm") or 0)
     v24 = lambda oid: vol.get(f"#{oid}0", 0.0) + vol.get(f"#{oid}1", 0.0)
 
-    # ---- 1. fills on the quotes left by the last run
-    open_orders = [dict(id=r[0], outcome=r[1], side=r[2], px=r[3], remaining=r[4], placed_ms=r[5])
-                   for r in L.db.execute("SELECT id, outcome, side, px, remaining, placed_ms FROM orders WHERE status='open'")]
+    # ---- 1. fills on the quotes still resting (placed by this or any earlier run)
+    seen = L.get("trades_seen", {}) or {}
+    open_orders = [dict(id=r[0], outcome=r[1], side=r[2], px=r[3], remaining=r[4], placed_ms=r[5], purpose=r[6])
+                   for r in L.db.execute("SELECT id, outcome, side, px, remaining, placed_ms, purpose FROM orders WHERE status='open'")]
     for oid in sorted({o["outcome"] for o in open_orders}):
         oo = [o for o in open_orders if o["outcome"] == oid]
-        trades = feed.trades(f"#{oid}0")
-        since = min(o["placed_ms"] for o in oo)
-        newer = [t for t in trades if int(t["time"]) > since]
-        if trades and len(newer) == len(trades):
-            ev("trade_window_truncated", outcome=oid, note="every returned print is newer than our quote; older prints may be missed (conservative)")
+        coin = f"#{oid}0"
+        trades = feed.trades(coin)
+        fresh = mc.fresh_trades(trades, seen.get(coin))      # never count the same print twice
+        since = max(min(o["placed_ms"] for o in oo), int((seen.get(coin) or [0])[0]))
+        if trades and all(int(t["time"]) > since for t in trades):
+            ev("trade_window_truncated", outcome=oid, note="every returned print is newer than our last check; older prints may be missed (conservative)")
+        seen[coin] = mc.update_seen(trades, seen.get(coin))
         spec, fm = L.spec(oid)
         fm = fm or 1.0
-        for f in mc.match_fills(oo, newer, cfg):
+        for f in mc.match_fills(oo, fresh, cfg):            # each order only fills on prints after its first placement
             p = positions.setdefault(oid, mc.empty_position(oid))
             res = mc.apply_fill(p, f["side"], f["px"], f["qty"], fm, cfg)
             cash += res["cash"]; realized_tot += res["realized"]; fees_tot += res["fee"]
@@ -234,7 +256,11 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
             ev("fill", outcome=oid, side=f["side"], px=f["px"], qty=f["qty"], trade_px=f["trade_px"], fee=round(res["fee"], 6),
                realized=round(res["realized"], 6), position=pos_str(p))
         for o in oo:
-            L.db.execute("UPDATE orders SET remaining=? WHERE id=?", (o["remaining"], o["id"]))
+            if o["remaining"] <= 0:
+                L.db.execute("UPDATE orders SET remaining=0, status='filled', closed_ts=? WHERE id=?", (now, o["id"]))
+            else:
+                L.db.execute("UPDATE orders SET remaining=? WHERE id=?", (o["remaining"], o["id"]))
+    L.put("trades_seen", seen)
 
     # ---- 2. settlement
     for oid, p in list(positions.items()):
@@ -309,45 +335,59 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
     if dd == "resumed":
         ev("drawdown_resume", equity=round(equity, 4))
 
-    # ---- 5. cancel last run's quotes
-    nc = L.db.execute("UPDATE orders SET status='cancelled', closed_ts=? WHERE status='open'", (now,)).rowcount
-    if nc:
-        ev("cancel_all", n=nc, reason="re-quote each run")
-
-    # ---- 6. choose a market and quote
+    # ---- 5. work up to max_markets markets; keep / cancel / place against the resting paper orders
+    resting = {}
+    for r in L.db.execute("SELECT id, outcome, side, px, remaining, purpose, placed_ms FROM orders WHERE status='open'"):
+        resting.setdefault(r[1], []).append(dict(id=r[0], outcome=r[1], side=r[2], px=r[3], remaining=r[4], purpose=r[5], placed_ms=r[6]))
+    worked = {}      # oid -> per-market record (in working order); markets not here get every resting order cancelled
+    stale = []
     if not data_ok:
         status = "NO_DATA"; note.append("info API returned no outcomeMeta / ctx / mids; no quotes this run")
     elif dd in ("paused", "triggered"):
         status = "PAUSED"; note.append(f"drawdown pause until {datetime.fromtimestamp(st['pause_until'], timezone.utc):%Y-%m-%d %H:%M} UTC")
     else:
-        held = list(positions)
-        order = held if held else sorted([oid for oid in cands], key=lambda oid: mc.candidate_rank(cands[oid][0], v24(oid), cfg))
-        evaluated = 0
-        for oid in order:
-            spec, o = cands[oid]
+        held = [oid for oid in positions if oid in cands]
+        rest = sorted([oid for oid in cands if oid not in positions], key=lambda oid: mc.candidate_rank(cands[oid][0], v24(oid), cfg))
+        total_exp = sum(mc.exposure(p) for p in positions.values())
+        reserved = 0.0     # buying notional of the orders already kept / placed this run, all markets
+        slots, evaluated = 0, 0
+
+        def skip(oid, why, key=None):
+            skip_reasons[key or why] = skip_reasons.get(key or why, 0) + 1
+            L.db.execute("INSERT INTO skips VALUES (?,?,?,?)", (run_id, now, oid, why))
+
+        for oid in held + rest:
             is_held = oid in positions
+            if not is_held and slots >= cfg["max_markets"]:
+                break
+            spec, o = cands[oid]
             b = book.get(oid)
+            p = positions.get(oid, mc.empty_position(oid))
             why = mc.eligibility(spec, None, b, v24(oid), now, cfg, held=is_held)
             if why:
-                skip_reasons[why] = skip_reasons.get(why, 0) + 1
-                L.db.execute("INSERT INTO skips VALUES (?,?,?,?)", (run_id, now, oid, why))
-                continue
-            # stale guard: book time and mark must be fresh
+                skip(oid, why); continue
+            # stale guard: book time and mark must be fresh (per market)
             S = mids.get(spec["underlying"])
             if S is None or not b or not b.get("time") or now_ms - b["time"] > cfg["stale_sec"] * 1000:
-                status = "STALE"; why = "stale or missing book/mark: all quotes cancelled"
-                L.db.execute("INSERT INTO skips VALUES (?,?,?,?)", (run_id, now, oid, why))
-                note.append(f"#{oid} {why}"); chosen = oid
-                break
+                skip(oid, "stale or missing book/mark: quotes cancelled", "stale or missing book/mark")
+                stale.append(oid); note.append(f"#{oid} stale or missing book/mark: quotes cancelled")
+                if is_held:
+                    slots += 1
+                    worked[oid] = dict(oid=oid, spec=spec, state="stale", pos=p, want=[], keep=[], place=[], fair=None, notes=[])
+                continue
             S = float(S)
             if now >= mc.quote_cutoff(spec, cfg):
-                chosen = oid; note.append(f"#{oid} past the quote cutoff; holding to settlement" if is_held else f"#{oid} past cutoff")
                 if is_held:
-                    break
+                    slots += 1
+                    note.append(f"#{oid} past the quote cutoff; holding to settlement")
+                    worked[oid] = dict(oid=oid, spec=spec, state="hold to settlement", pos=p, want=[], keep=[], place=[], fair=None, notes=[])
+                else:
+                    skip(oid, "past quote cutoff")
                 continue
-            evaluated += 1
-            if evaluated > 8:
-                break
+            if not is_held:
+                evaluated += 1
+                if evaluated > cfg.get("max_new_market_evals", 12):
+                    break
             T = (spec["expiry"] - now) / YEAR
             hrs = feed.candles(spec["underlying"], "1h", now_ms - 7 * 86400 * 1000, now_ms)
             s_real = mc.realized_vol_from_closes([float(c["c"]) for c in hrs]) if hrs else None
@@ -362,9 +402,7 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
                 s_imp = mc.implied_vol((book[q]["bid"] + book[q]["ask"]) / 2, S, ps["strike"], (ps["expiry"] - now) / YEAR)
             sig = mc.blend_sigma(s_real, s_imp, spec["stock"], cfg)
             if not sig:
-                why = "no volatility estimate"
-                skip_reasons[why] = skip_reasons.get(why, 0) + 1
-                L.db.execute("INSERT INTO skips VALUES (?,?,?,?)", (run_id, now, oid, why)); continue
+                skip(oid, "no volatility estimate"); continue
             fv = mc.fair_value(S, spec["strike"], sig, T, cfg)
             bad = mc.book_problem(b, cfg)   # only a held market gets here with a bad book (eligibility skips the rest)
             two_sided = b.get("bid") is not None and b.get("ask") is not None
@@ -378,59 +416,112 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
             fm = mc.fee_mult(o, cfg) if o.get("name") else (L.spec(oid)[1] or 1.0)
             L.db.execute("INSERT INTO marks VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                          (run_id, now, oid, S, s_real, s_imp, sig, fv["fair"], fv["lo"], fv["hi"], b.get("bid"), b.get("ask"), mid, w, fm))
-            if abs(fv["fair"] - mid) > cfg["max_model_gap"] and not is_held:
-                why = f"model {fv['fair']*100:.1f}c vs mid {mid*100:.1f}c (gap > {cfg['max_model_gap']*100:.0f}c)"
-                skip_reasons["model vs mid gap > 5c"] = skip_reasons.get("model vs mid gap > 5c", 0) + 1
-                L.db.execute("INSERT INTO skips VALUES (?,?,?,?)", (run_id, now, oid, why)); continue
-            p = positions.get(oid, mc.empty_position(oid))
-            want, notes = mc.desired_orders(spec, p, fv["fair"], w, b, cash, cfg, book_ok=bad is None)
+            if not is_held and abs(fv["fair"] - mid) > cfg["max_model_gap"]:
+                skip(oid, f"model {fv['fair']*100:.1f}c vs mid {mid*100:.1f}c (gap > {cfg['max_model_gap']*100:.0f}c)",
+                     f"model vs mid gap > {cfg['max_model_gap']*100:.0f}c")
+                continue
+            budget = max(0.0, min(cash - reserved, cfg.get("max_total_exposure_usd", cfg["capital_usd"]) - total_exp - reserved))
+            want, notes = mc.desired_orders(spec, p, fv["fair"], w, b, budget, cfg, book_ok=bad is None)
+            if not is_held and not want:
+                skip(oid, "no quotes fit: " + ("; ".join(notes) or "none"), "no quotes fit the budget/caps")
+                continue
             note += [f"#{oid} {n}" for n in notes]
-            chosen = oid
-            fair_info = dict(fair=fv["fair"], lo=fv["lo"], hi=fv["hi"], S=S, sigma=sig, s_real=s_real, s_imp=s_imp, w=w,
-                             bid=b.get("bid"), ask=b.get("ask"), fm=fm)
+            keep, cancel, place = mc.reconcile(resting.get(oid, []), want, cfg)
+            reserved += sum(mc.buy_notional(e, p) for e, _ in keep) + sum(mc.buy_notional(d, p) for d in place)
+            slots += 1
             L.remember_market(spec, fm, o.get("description", ""), now)
-            for d in want:
-                L.db.execute("INSERT INTO orders(run_id, outcome, side, px, qty, remaining, purpose, placed_ms, status, fair, width, book_bid, book_ask)"
-                             " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                             (run_id, oid, d["side"], d["px"], d["qty"], d["qty"], d["purpose"], now_ms, "open", fv["fair"], w, b.get("bid"), b.get("ask")))
-                posted.append(d)
-                ev("quote", outcome=oid, side=d["side"], px=d["px"], qty=d["qty"], purpose=d["purpose"], fair=round(fv["fair"], 4),
-                   width=round(w, 4), book=[b.get("bid"), b.get("ask")])
-            quotes_posted = len(posted)
-            if is_held or len(positions) + 1 >= cfg["max_markets"]:
-                break
-        if chosen is None and status == "OK":
-            status = "NO_MARKET"; note.append("no market passed the filters")
+            worked[oid] = dict(oid=oid, spec=spec, state="reduce only (bad book)" if bad else ("reduce" if p["qty"] else "quote"),
+                               pos=p, want=want, keep=keep, place=place, notes=notes,
+                               fair=dict(fair=fv["fair"], lo=fv["lo"], hi=fv["hi"], S=S, sigma=sig, s_real=s_real, s_imp=s_imp,
+                                         w=w, bid=b.get("bid"), ask=b.get("ask"), fm=fm))
+        if not worked:
+            if stale:
+                status = "STALE"
+            elif status == "OK":
+                status = "NO_MARKET"; note.append("no market passed the filters")
 
-    # ---- 7. save run + reports
+    # cancel every resting order not kept; place the new ones
+    kept_ids = {e["id"] for m in worked.values() for e, _ in m["keep"]}
+    n_cancel = 0
+    for oid, oo in resting.items():
+        for e in oo:
+            if e["id"] in kept_ids:
+                continue
+            L.db.execute("UPDATE orders SET status='cancelled', closed_ts=? WHERE id=?", (now, e["id"]))
+            n_cancel += 1
+    if n_cancel:
+        ev("cancel", n=n_cancel, reason="price moved past the re-quote tolerance, purpose/size changed, market left, or no quotes this run")
+    posted, kept = [], []
+    for oid, m in worked.items():
+        f_ = m["fair"] or {}
+        for e, d in m["keep"]:
+            L.db.execute("UPDATE orders SET kept_runs=COALESCE(kept_runs,0)+1, last_run_id=? WHERE id=?", (run_id, e["id"]))
+            q = dict(outcome=oid, side=e["side"], px=e["px"], qty=e["remaining"], purpose=e["purpose"], kept=True, order_id=e["id"])
+            kept.append(q)
+            ev("quote_kept", outcome=oid, order_id=e["id"], side=e["side"], px=e["px"], remaining=e["remaining"],
+               purpose=e["purpose"], desired_px=d["px"])
+        for d in m["place"]:
+            cur = L.db.execute("INSERT INTO orders(run_id, outcome, side, px, qty, remaining, purpose, placed_ms, status, fair, width, book_bid, book_ask, kept_runs, last_run_id)"
+                               " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,0,?)",
+                               (run_id, oid, d["side"], d["px"], d["qty"], d["qty"], d["purpose"], now_ms, "open", f_.get("fair"), f_.get("w"),
+                                f_.get("bid"), f_.get("ask"), run_id))
+            q = dict(outcome=oid, side=d["side"], px=d["px"], qty=d["qty"], purpose=d["purpose"], kept=False, order_id=cur.lastrowid)
+            posted.append(q)
+            ev("quote", outcome=oid, side=d["side"], px=d["px"], qty=d["qty"], purpose=d["purpose"],
+               fair=round(f_.get("fair") or 0, 4), width=round(f_.get("w") or 0, 4), book=[f_.get("bid"), f_.get("ask")])
+        m["quotes"] = [q for q in kept + posted if q["outcome"] == oid]
+    resting_now = kept + posted
+    quotes_posted = len(posted)
+    chosen = next(iter(worked), None) or (stale[0] if stale else None)
+    for oid, m in worked.items():
+        p = positions.get(oid, mc.empty_position(oid))
+        f_ = m["fair"] or {}
+        L.db.execute("INSERT INTO run_markets VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                     (run_id, now, oid, market_name(m["spec"]), m["state"], f_.get("fair"), f_.get("bid"), f_.get("ask"),
+                      quotes_str(m["quotes"]), pos_str(p), mc.exposure(p), sum(mc.buy_notional(q, p, q["qty"]) for q in m["quotes"]),
+                      "; ".join(m["notes"])[:300]))
+
+    # ---- 6. save run + reports
     L.put("cash", cash); L.put("realized", realized_tot); L.put("fees", fees_tot)
-    spec_c = cands.get(chosen, (None, {}))[0] if chosen else None
-    mname = market_name(spec_c) if spec_c else ""
+    spec_c = cands.get(chosen, (None, {}))[0] if chosen in cands else None
+    names = [f"#{oid} {market_name(m['spec'])}" for oid, m in worked.items()]
+    mname = (market_name(spec_c) + "".join(f"; {n}" for n in names[1:])) if spec_c else ""
+    first = worked.get(chosen, {}) if chosen else {}
+    fair_info = first.get("fair") or {}
     p_all = "; ".join(f"#{k} {pos_str(v)}" for k, v in positions.items()) or "flat"
-    qb = next((d["px"] for d in posted if d["side"] == "bid"), None)
-    qa = next((d["px"] for d in posted if d["side"] == "ask"), None)
+    fq = first.get("quotes", [])
+    qb = next((d["px"] for d in fq if d["side"] == "bid"), None)
+    qa = next((d["px"] for d in fq if d["side"] == "ask"), None)
+    mk_json = json.dumps([dict(outcome=oid, state=m["state"], quotes=quotes_str(m["quotes"]), fair=(m["fair"] or {}).get("fair"))
+                          for oid, m in worked.items()])
     L.db.execute("""UPDATE runs SET status=?, market=?, market_name=?, fair=?, bid=?, ask=?, book_bid=?, book_ask=?, quotes_posted=?,
-                    fills=?, position=?, cash=?, inv_value=?, equity=?, realized=?, unrealized=?, fees=?, note=? WHERE run_id=?""",
+                    fills=?, position=?, cash=?, inv_value=?, equity=?, realized=?, unrealized=?, fees=?, note=?, markets=?, quotes_kept=?
+                    WHERE run_id=?""",
                  (status, chosen, mname, fair_info.get("fair"), qb, qa, fair_info.get("bid"), fair_info.get("ask"), quotes_posted,
-                  nfills, p_all, cash, inv_value, equity, realized_tot, unreal, fees_tot, "; ".join(note)[:500], run_id))
+                  nfills, p_all, cash, inv_value, equity, realized_tot, unreal, fees_tot, "; ".join(note)[:500], mk_json, len(kept), run_id))
     top_skips = dict(sorted(skip_reasons.items(), key=lambda kv: -kv[1])[:8])
     for k, v in skip_reasons.items():   # always show the book-guard counts, even when outside the top 8
         if "book" in k or "spread" in k:
             top_skips.setdefault(k, v)
-    ev("run", run_id=run_id, status=status, market=chosen, quotes=quotes_posted, fills=nfills, equity=round(equity, 4),
-       cash=round(cash, 4), realized=round(realized_tot, 4), unrealized=round(unreal, 4), fees=round(fees_tot, 6), skips=top_skips)
+    ev("run", run_id=run_id, status=status, market=chosen, markets=list(worked), quotes_new=quotes_posted, quotes_kept=len(kept),
+       fills=nfills, equity=round(equity, 4), cash=round(cash, 4), realized=round(realized_tot, 4), unrealized=round(unreal, 4),
+       fees=round(fees_tot, 6), skips=top_skips)
     L.db.commit()
     with open(ev_path, "a") as f:
         for e in events:
             f.write(json.dumps(e) + "\n")
-    write_reports(L, data_dir, cfg, now, dict(run_id=run_id, status=status, chosen=chosen, spec=spec_c, fair=fair_info,
-                                                posted=posted, fills=run_fills, settles=run_settles, positions=positions,
-                                                cash=cash, inv_value=inv_value, equity=equity, realized=realized_tot,
-                                                unreal=unreal, fees=fees_tot, note=note, skips=top_skips, dd=dd,
-                                                desc=(outs.get(chosen) or {}).get("description", "")))
+    write_reports(L, data_dir, cfg, now, dict(run_id=run_id, status=status, worked=worked, fills=run_fills, settles=run_settles,
+                                                positions=positions, cash=cash, inv_value=inv_value, equity=equity,
+                                                realized=realized_tot, unreal=unreal, fees=fees_tot, note=note, skips=top_skips,
+                                                dd=dd, outs=outs, posted=posted, kept=kept))
     L.db.close()
-    log(f"run {run_id}: {status} market={chosen} quotes={quotes_posted} fills={nfills} equity={equity:.4f}")
-    return dict(run_id=run_id, status=status, market=chosen, quotes=posted, fills=nfills, equity=equity, skips=top_skips)
+    log(f"run {run_id}: {status} markets={list(worked)} new={quotes_posted} kept={len(kept)} fills={nfills} equity={equity:.4f}")
+    return dict(run_id=run_id, status=status, market=chosen, markets=list(worked), quotes=resting_now, new_quotes=posted,
+                kept_quotes=kept, fills=nfills, equity=equity, skips=top_skips)
+
+
+def quotes_str(qs):
+    return ", ".join(f"{q['side']} {q['qty']} @ {q['px']*100:.1f}c ({q['purpose']}{', kept' if q.get('kept') else ''})" for q in qs) or "none"
 
 
 def market_name(spec):
@@ -445,20 +536,12 @@ def market_name(spec):
 def write_reports(L, data_dir, cfg, now, r):
     cap = cfg["capital_usd"]
     ts = datetime.fromtimestamp(now, timezone.utc)
-    f = r["fair"]
     lines = [f"# HIP-4 paper market-maker: latest run", "",
              f"Run {r['run_id']} at {ts:%Y-%m-%d %H:%M} UTC. **Paper only**: public data, no keys, no orders.", "",
              f"- **Status:** {r['status']}",
-             f"- **Market:** " + (f"#{r['chosen']} {market_name(r['spec'])}" if r["spec"] else "none"),
-             ]
-    if r["desc"]:
-        lines.append(f"- **Description:** `{r['desc']}`")
-    if f:
-        lines += [f"- **Model:** perp {f['S']:g}, sigma {f['sigma']*100:.1f}% (realized {fmt_pct(f['s_real'])}, book-implied {fmt_pct(f['s_imp'])}), "
-                  f"fair {fmt_c(f['fair'])} (band {fmt_c(f['lo'])}-{fmt_c(f['hi'])}), fee x{f['fm']:g}",
-                  f"- **Book:** {fmt_c(f['bid'])} / {fmt_c(f['ask'])}; half-width {fmt_c(f['w'])}"]
-    lines.append("- **Quotes posted:** " + (", ".join(f"{d['side']} {d['qty']} @ {d['px']*100:.1f}c ({d['purpose']})" for d in r["posted"]) or "none"))
-    lines.append("- **Fills this run:** " + (", ".join(f"#{x['outcome']} {x['side']} {x['qty']} @ {x['px']*100:.1f}c (print {x['trade_px']*100:.2f}c)" for x in r["fills"]) or "none"))
+             f"- **Markets worked:** {len(r['worked'])} of max {cfg['max_markets']}",
+             f"- **Quotes resting:** {len(r['posted']) + len(r['kept'])} ({len(r['posted'])} new, {len(r['kept'])} kept from earlier runs)",
+             "- **Fills this run:** " + (", ".join(f"#{x['outcome']} {x['side']} {x['qty']} @ {x['px']*100:.1f}c (print {x['trade_px']*100:.2f}c)" for x in r["fills"]) or "none")]
     if r["settles"]:
         lines.append("- **Settled:** " + ", ".join(f"#{s['outcome']} YES={s['yes']:g} ({s['qty']} {s['side']}, PnL {usd(s['realized'])})" for s in r["settles"]))
     lines += [f"- **Inventory:** " + ("; ".join(f"#{k} {pos_str(v)}" for k, v in r["positions"].items()) or "flat"),
@@ -467,6 +550,26 @@ def write_reports(L, data_dir, cfg, now, r):
               f"- **Drawdown guard:** {r['dd']}"]
     if r["note"]:
         lines.append("- **Notes:** " + "; ".join(r["note"]))
+    if r["worked"]:
+        lines += ["", "## Markets", "",
+                  "| Market | State | Fair (band) | Book | Quotes | Position | Cost basis | Buying reserved |",
+                  "| :--- | :--- | ---: | :--- | :--- | :--- | ---: | ---: |"]
+        for oid, m in r["worked"].items():
+            f = m["fair"] or {}
+            p = r["positions"].get(oid, mc.empty_position(oid))
+            res = sum(mc.buy_notional(q, p, q["qty"]) for q in m.get("quotes", []))
+            fair = f"{fmt_c(f.get('fair'))} ({fmt_c(f.get('lo'))}-{fmt_c(f.get('hi'))})" if f else "n/a"
+            book = f"{fmt_c(f.get('bid'))} / {fmt_c(f.get('ask'))}" if f else "n/a"
+            lines.append(f"| #{oid} {market_name(m['spec'])} | {m['state']} | {fair} | {book} | {quotes_str(m.get('quotes', []))} | "
+                         f"{pos_str(p)} | ${mc.exposure(p):,.2f} | ${res:,.2f} |")
+        lines.append("")
+        for oid, m in r["worked"].items():
+            f = m["fair"]
+            desc = (r["outs"].get(oid) or {}).get("description", "")
+            if f:
+                lines.append(f"- **#{oid} model:** perp {f['S']:g}, sigma {f['sigma']*100:.1f}% (realized {fmt_pct(f['s_real'])}, "
+                             f"book-implied {fmt_pct(f['s_imp'])}), half-width {fmt_c(f['w'])}, fee x{f['fm']:g}"
+                             + (f"; `{desc}`" if desc else ""))
     if r["skips"]:
         lines += ["", "## Why markets were skipped (this run)", "", "| Reason | Markets |", "| :--- | ---: |"]
         lines += [f"| {k} | {v} |" for k, v in r["skips"].items()]
@@ -497,9 +600,10 @@ def write_day(L, data_dir, cfg, day):
     quotes = sum(x[10] or 0 for x in runs)
     total = eq1 - cap
     L_ = [f"# HIP-4 paper market-maker: {day} (UTC)", "",
-          "Paper only (public Hyperliquid data, no keys, no orders). One row per run.", "",
+          "Paper only (public Hyperliquid data, no keys, no orders). One row per run; when a run works several "
+          "markets, the Market, Fair, Quote and Book cells list them in the same order, joined by \" / \".", "",
           "## Day summary", "",
-          f"- **Runs:** {len(runs)}; quotes posted {quotes}; fills {len(fills)}; settlements {len(sets)}",
+          f"- **Runs:** {len(runs)}; new quotes posted {quotes}; fills {len(fills)}; settlements {len(sets)}",
           f"- **Fees:** ${fees:,.4f}; realized PnL today {usd(real)} (after fees)",
           f"- **Equity:** ${eq0:,.2f} at start of day -> ${eq1:,.2f} now ({usd(eq1 - eq0)} today, {usd(total)} vs ${cap:,.0f} start)",
           f"- **What we'd have earned:** live with ${cap:,.0f}, today's result would be {usd(eq1 - eq0)} "
@@ -517,14 +621,39 @@ def write_day(L, data_dir, cfg, day):
     L_ += ["## Runs", "",
            "| Time (UTC) | Status | Market | Fair | Quote bid | Quote ask | Book | Quotes | Fills | Position | Realized | Unrealized | Equity | Note |",
            "| :--- | :--- | :--- | ---: | ---: | ---: | :--- | ---: | ---: | :--- | ---: | ---: | ---: | :--- |"]
+    per_run = {}
+    for rid, oid, fair, bb, ba, qs in db.execute("SELECT m.run_id, m.outcome, m.fair, m.book_bid, m.book_ask, m.quotes FROM run_markets m "
+                                                  "WHERE m.ts>=? AND m.ts<? ORDER BY m.rowid", (t0, t1)):
+        per_run.setdefault(rid, []).append((oid, fair, bb, ba, qs))
     for x in runs:
         book = f"{fmt_c(x[8])}/{fmt_c(x[9])}" if x[8] is not None else "n/a"
         mk = f"#{x[3]} {x[4]}" if x[3] else "none"
         note = (x[16] or "").replace("|", "/")[:160]
+        ms = per_run.get(x[0])
+        if ms and len(ms) > 1:
+            # several markets in one run: each cell lists the markets in the same order, joined by " / "
+            mk = " / ".join(f"#{m[0]}" for m in ms)
+            book = " / ".join(f"{fmt_c(m[2])}-{fmt_c(m[3])}" for m in ms)
+            L_.append(f"| {datetime.fromtimestamp(x[1], timezone.utc):%H:%M} | {x[2]} | {mk} | {' / '.join(fmt_c(m[1]) for m in ms)} | "
+                      f"{' / '.join(q_side(m[4], 'bid') for m in ms)} | {' / '.join(q_side(m[4], 'ask') for m in ms)} | "
+                      f"{book} | {x[10] or 0} | {x[11] or 0} | {x[12] or 'flat'} | {usd(x[14])} | {usd(x[15])} | ${x[13]:,.2f} | {note} |")
+            continue
         L_.append(f"| {datetime.fromtimestamp(x[1], timezone.utc):%H:%M} | {x[2]} | {mk} | {fmt_c(x[5])} | {fmt_c(x[6])} | {fmt_c(x[7])} | "
                   f"{book} | {x[10] or 0} | {x[11] or 0} | {x[12] or 'flat'} | {usd(x[14])} | {usd(x[15])} | ${x[13]:,.2f} | {note} |")
     with open(os.path.join(data_dir, "reports", f"{day}.md"), "w") as fh:
         fh.write("\n".join(L_) + "\n")
+
+
+def q_side(qs, side):
+    """'40.2c x8' for the first quote of this side in a quotes_str() string, else 'none'."""
+    for part in (qs or "").split(", "):
+        if part.startswith(side + " "):
+            try:
+                _, qty, _, px = part.split(" ")[:4]
+                return f"{px} x{qty}"
+            except ValueError:
+                return part
+    return "none"
 
 
 def load_config(path):
