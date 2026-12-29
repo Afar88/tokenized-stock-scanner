@@ -114,13 +114,13 @@ turns them all off; every window below is a config key.
 ## Headline tripwire
 
 Set `GEMINI_API_KEY` as a GitHub Actions repository secret (or in the environment for a local run).
-Use a [free-tier Gemini API project](https://ai.google.dev/gemini-api/docs/pricing#gemini-3.8-flash).
+Use a [free-tier Gemini API project](https://ai.google.dev/gemini-api/docs/pricing#gemini-3.5-flash-lite).
 Without a key the guard quietly skips all network calls. Never put a key in the JSON config.
 
 Each run checks resting markets and markets about to get a quote. It searches Google News RSS by
 asset name and ticker (ticker alone for unmapped assets), plus [CoinDesk RSS](https://www.coindesk.com/arc/outboundfeeds/rss/)
 for crypto. Only matching titles published in the last hour qualify. The bot sends the public title and
-asset, not article bodies, positions or orders, to `gemini-3.8-flash` for a structured JSON judgment.
+asset, not article bodies, positions or orders, to `gemini-3.5-flash-lite` for a structured JSON judgment.
 
 | `--config` key | Default | Effect |
 |---|---:|---|

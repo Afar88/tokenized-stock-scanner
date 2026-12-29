@@ -14,7 +14,7 @@ from urllib.parse import urlencode
 import market_rules as mr
 
 COINDESK = "https://www.coindesk.com/arc/outboundfeeds/rss/"
-GEMINI = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent"
+GEMINI = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"
 TIMEOUT = 10
 NAMES = {
     "SOL": "Solana", "ETH": "Ethereum", "BTC": "Bitcoin", "HYPE": "Hyperliquid", "ZEC": "Zcash",
