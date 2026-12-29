@@ -472,6 +472,15 @@ class Pusher:
 
 
 # ---------------------------------------------------------------- the daemon
+def headline_state(cfg, env=None):
+    """'on', or why the headline tripwire is off. Same rule as headline_tripwire.Tripwire (key from GEMINI_API_KEY,
+    which systemd sets from /etc/hip4.env and then /run/hip4/secrets.env). Never returns the key itself."""
+    env = os.environ if env is None else env
+    if not cfg.get("headline_tripwire_enabled", True):
+        return "off (disabled in config)"
+    return "on" if (env.get("GEMINI_API_KEY") or "").strip() else "off (no GEMINI_API_KEY)"
+
+
 class Daemon:
     def __init__(self, data_dir, cfg, repo_dir=None, ws=None, rest=None, clock=time.time, run_fn=None, pusher=None,
                  log=None, fixed_clock=False):
@@ -666,7 +675,8 @@ class Daemon:
     def run_forever(self, idle=0.2):
         self.install_signals()
         self.log(f"hip4 daemon starting (paper only): data {self.data_dir}, ledger {os.path.join(self.data_dir, LEDGER)}, "
-                 f"repo {self.repo_dir}, push {'on' if self.pusher.token() else 'off (no GITHUB_TOKEN)'}")
+                 f"repo {self.repo_dir}, push {'on' if self.pusher.token() else 'off (no GITHUB_TOKEN)'}, "
+                 f"headline {headline_state(self.cfg)}")
         if hasattr(self.ws, "start"):
             self.ws.start()
         try:

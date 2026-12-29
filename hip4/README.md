@@ -21,7 +21,7 @@ measure, on paper, whether quoting survives adverse selection.
 | `grading.py` | Self-grading (markouts, calibration) and gated, bounded auto-tuning; the "Self-grading" report section |
 | `daemon.py` | Nonstop mode for a server: websocket feed, reprice on book/perp moves, live-print fills, reports + push every 10 min (see "Run on a server") |
 | `wsclient.py` | Minimal stdlib websocket client used by the daemon |
-| `deploy/hip4-daemon.service`, `deploy/install.sh` | systemd unit and installer for the daemon (Ubuntu 24.04) |
+| `deploy/hip4-daemon.service`, `deploy/install.sh`, `deploy/fetch_secrets.sh` | systemd unit, installer and SSM secret fetcher for the daemon (Ubuntu 24.04) |
 | `tests/` | Offline tests with fake market data, RSS and Gemini responses, and mocked websocket messages |
 | `../.github/workflows/hip4-paper.yml` | Offline PR tests and paper runs dispatched by an outside cron-job.org timer every ~10 minutes |
 
@@ -302,20 +302,58 @@ cd /opt/hip4 && sudo git pull && sudo bash hip4/deploy/install.sh
 journalctl -u hip4-daemon -f
 ```
 
-`install.sh` creates `/opt/hip4/.venv` if needed, creates `/etc/hip4.env` (mode 600) from a template if missing,
-restores the latest ledger + reports from the public `hip4-data` branch into `/var/lib/hip4` (skipped when a ledger
-is already there; `--force-restore` replaces it), installs `hip4-daemon.service` (`Restart=always`, user `ubuntu`,
-`EnvironmentFile=/etc/hip4.env`) and enables and starts it. To save results back to GitHub, put a fine-grained token
-with Contents read/write on this repo only in `/etc/hip4.env` as `GITHUB_TOKEN=...` and
-`sudo systemctl restart hip4-daemon`. Update: `cd /opt/hip4 && sudo git pull && sudo systemctl restart hip4-daemon`.
+`install.sh` creates `/opt/hip4/.venv` if needed, creates `/etc/hip4.env` (mode 600, non-secret settings) from a
+template if missing, restores the latest ledger + reports from the public `hip4-data` branch into `/var/lib/hip4`
+(skipped when a ledger is already there; `--force-restore` replaces it), installs the AWS CLI if missing (snap
+`aws-cli`, else apt `awscli`), installs a root-owned copy of `fetch_secrets.sh` at `/usr/local/lib/hip4/`, installs
+`hip4-daemon.service` (`Restart=always`, user `ubuntu`) and enables and starts it.
+Update: `cd /opt/hip4 && sudo git pull && sudo bash hip4/deploy/install.sh` (or just `sudo systemctl restart hip4-daemon`
+when only Python files changed).
 One-off check without the websocket: `HIP4_DATA_DIR=$HOME/hip4-check /opt/hip4/.venv/bin/python hip4/daemon.py --once`
 (paths come from the environment: `HIP4_DATA_DIR`, `HIP4_CONFIG`, `HIP4_REPO_DIR`; they must sit under /var/lib, /opt, /srv, /home, /etc or the repo).
+
+**Secrets (AWS SSM Parameter Store).** Nothing secret is typed on the server or kept in git. Two optional
+SecureString parameters in `eu-north-1`:
+
+| Parameter | Becomes | Enables |
+|---|---|---|
+| `/hip4/github_token` | `GITHUB_TOKEN` | push of ledger + reports to `hip4-data` (fine-grained token, Contents read/write on this repo only) |
+| `/hip4/gemini_api_key` | `GEMINI_API_KEY` | the headline tripwire |
+
+Before every start, systemd runs `fetch_secrets.sh` as root (`ExecStartPre=+`); it reads each parameter with the
+instance's IAM role (`ssm:GetParameter` on `arn:aws:ssm:eu-north-1:716997671778:parameter/hip4/*` plus `kms:Decrypt`)
+and writes `/run/hip4/secrets.env` (mode 600, owner `ubuntu`). The unit reads `EnvironmentFile=/etc/hip4.env` and then
+`EnvironmentFile=-/run/hip4/secrets.env`; systemd reads them in that order and the later file wins, so an SSM value
+overrides an empty `GEMINI_API_KEY=` in `/etc/hip4.env`. A parameter that does not exist is left out; a failed AWS call
+keeps the value from the previous `secrets.env` when there is one (it survives restarts, not a stop), otherwise leaves
+it out. Either way the script logs a warning and exits 0, so the daemon always starts (push or headlines just stay
+off). Values are never printed.
+
+Add or rotate a secret from any machine with AWS credentials for account 716997671778 (or AWS CloudShell in
+eu-north-1), typing the value at a hidden prompt so it stays out of shell history:
+
+```
+read -rs V && aws ssm put-parameter --region eu-north-1 --name /hip4/github_token --type SecureString --overwrite --value "$V"; unset V
+read -rs V && aws ssm put-parameter --region eu-north-1 --name /hip4/gemini_api_key --type SecureString --overwrite --value "$V"; unset V
+```
+
+(or AWS console -> Systems Manager -> Parameter Store -> Create / Edit, type SecureString). Remove one with
+`aws ssm delete-parameter --region eu-north-1 --name /hip4/gemini_api_key`. Then on the server:
+
+```
+sudo bash /opt/hip4/hip4/deploy/install.sh --refresh-secrets      # restart; prints the fetch_secrets lines
+journalctl -u hip4-daemon -b --no-pager -o cat | grep -E "fetch_secrets:|hip4 daemon starting" | tail -4
+```
+
+The start-up line ends with `push on|off (no GITHUB_TOKEN), headline on|off (no GEMINI_API_KEY)`. Secrets only
+change on a restart. `GITHUB_TOKEN=` / `GEMINI_API_KEY=` in `/etc/hip4.env` still work as a fallback without SSM,
+but an SSM value always wins.
 
 **Handover (only one writer).** While the daemon owns the ledger, the GitHub Actions batch run must not write
 `hip4-data`. Set the repository variable `HIP4_BATCH_DISABLED=true` (Settings -> Secrets and variables -> Actions ->
 Variables): the workflow's `paper` job is then skipped (a `batch-disabled` job logs why), and `paper_mm.py` itself
 exits without writing when that env (or config `batch_disabled`) is set. Order: set the variable, then run
-`install.sh --force-restore` so the daemon starts from the last batch ledger, then add `GITHUB_TOKEN`. Pausing the
+`install.sh --force-restore` so the daemon starts from the last batch ledger, then add `/hip4/github_token` in SSM and `--refresh-secrets`. Pausing the
 cron-job.org timer is optional once the variable is set. To go back, delete the variable (and stop the daemon or
 remove its token). If both write anyway, `data_branch.sh` never overwrites the other's newer data: a conflicting save
 keeps the branch as it is and retries next time.
