@@ -127,6 +127,12 @@ DEFAULT_CONFIG = {
     "headline_min_confidence": 0.7,
     "headline_pause_min": 60,
     "headline_max_calls": 10,               # shared across all markets, including failed calls
+    # ---- exit guard (added 2026-12-29 after #91871): the rules above only block OPENING quotes, so a closing quote
+    # used to chase fair value through a spike (run 100 posted a 51.3c bid that filled at 51.3c on 41-42c prints).
+    "exit_guard_enabled": True,
+    "exit_guard_extra_width": 0.02,         # volatile window, no previous closing quote: post at least 2c wider than normal
+    "exit_max_step_c": 3.0,                 # in CENTS: a closing quote moves at most 3c more aggressive per run (any run)
+    "exit_guard_expiry_min": 30,            # under 30 min to expiry the guard is off (old behaviour)
 }
 
 SKIP_TYPES_PREFIX = ("template:sports", "template:priceTouch", "template:scalarPrice",
@@ -586,6 +592,39 @@ def desired_orders(spec: dict, pos: dict, fair: float, w: float, book: dict, cas
                     else:
                         notes.append(f"top-up would take exposure to ${after:.2f}, over the ${rescue_cap:g} rescue cap; holding")
     return out[: cfg["max_resting_orders"]], notes
+
+
+# ---------------------------------------------------------------- exit guard (closing quotes)
+def more_aggressive(side: str, px: float, than: float) -> bool:
+    """A bid is more aggressive when higher, an ask when lower (closer to crossing the book)."""
+    return px > than + 1e-9 if side == "bid" else px < than - 1e-9
+
+
+def guard_exit_price(side: str, want: float, prev: float | None, volatile: bool,
+                     cfg: dict = DEFAULT_CONFIG) -> tuple[float, str | None]:
+    """Price a closing ('reduce') quote may rest at. Returns (px, reason) with reason None when unchanged.
+
+    side 'bid' (we hold NO) or 'ask' (we hold YES); want = the normal closing price (fair -/+ width, book-capped);
+    prev = the price of the previous run's closing quote on this market (None if there was none).
+      - volatile window with a previous quote: no more aggressive than prev (hold it or back off)       -> 'held'
+      - volatile window, no previous quote: at least exit_guard_extra_width less aggressive than want   -> 'wider'
+      - always, with a previous quote: at most exit_max_step_c cents more aggressive than prev         -> 'step'
+    Moving less aggressive is never limited. The result stays on the tick grid inside (0, 1), so a closing quote
+    always exists."""
+    t = cfg["tick"]
+    sign = 1 if side == "bid" else -1          # +1: aggressive = up
+    px, reason = want, None
+    if prev is not None:
+        cap = prev if volatile else prev + sign * (cfg.get("exit_max_step_c", 3.0) or 0.0) / 100.0
+        if more_aggressive(side, px, cap):
+            px, reason = cap, ("held" if volatile else "step")
+    elif volatile:
+        px, reason = want - sign * (cfg.get("exit_guard_extra_width", 0.02) or 0.0), "wider"
+    if reason is None:
+        return want, None
+    px = _floor_tick(px, t) if side == "bid" else _ceil_tick(px, t)
+    px = round(min(max(px, t), 1 - t), 6)
+    return px, reason
 
 
 # ---------------------------------------------------------------- resting quotes across runs

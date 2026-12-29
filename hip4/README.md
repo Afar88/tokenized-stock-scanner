@@ -79,7 +79,8 @@ measure, on paper, whether quoting survives adverse selection.
 
 ## Market-type trading rules (`market_rules.py`)
 
-Each rule blocks **opening quotes and top-ups only**; a held position always keeps its closing quote. A blocked flat
+Each rule blocks **opening quotes and top-ups only**; a held position always keeps its closing quote, whose
+price the exit guard below limits during these windows. A blocked flat
 market is skipped and counted under its skip reason (`US hours: ...`, `earnings: ...`, `macro: release window`,
 `shock breaker: ...`, `calendar: ...`); a blocked held market is noted as "closing quotes only". `rules_enabled`
 turns them all off; every window below is a config key.
@@ -110,6 +111,35 @@ turns them all off; every window below is a config key.
   within the last 10 min of 1m candles (high/low vs the first open), or the outcome book's spread is more than 2x the
   median of our snapshots of it over the last 2h (at least 3), opening quotes on that market stop for 30 min
   (`shock_*` keys). Logged as a `shock_breaker` event; active pauses are listed on the report's "Trading rules" line.
+
+## Exit guard (closing quotes)
+
+The rules above only block **opening** quotes, so before 29 Dec 2026 a closing quote chased fair value. Post-mortem
+#91871 (XYZ100 >= 27911): we held 25 NO @ 58c; at the 14:30 UTC US open the index spiked through the strike and
+YES went 37c -> 52c. Each run re-priced the closing bid to fair - width (30.6c, 37.8c, 32.8c, 43.9c), and run 100
+(14:43 UTC) posted 51.3c. It rested 10 minutes, the index fell back, prints hit 41-42c and the stale bid filled at
+51.3c (realized -$2.32). The exit guard (`paper_mm.exit_guard`, `mm_core.guard_exit_price`) now limits closing quotes:
+
+- **No chasing in volatile windows:** during the first 30 min of the US session (stock/index markets,
+  `us_open_extra_width_min`), an active shock-breaker pause, a macro-release pause or a headline pause on that
+  market, a closing quote may not get more aggressive than the previous run's closing quote on that market (a
+  closing bid cannot go up, a closing ask cannot go down). Holding the price or backing off is fine. With no previous
+  closing quote, it is posted `exit_guard_extra_width` (2c) wider than normal.
+- **Step limit, always:** a closing quote moves at most `exit_max_step_c` (3, in cents) more aggressive per run
+  than the previous closing price on that market. Moving less aggressive is unlimited.
+- A closing quote always exists (the guard only changes its price, never removes it). Under
+  `exit_guard_expiry_min` (30) minutes to expiry the guard is off.
+- The previous price is kept per held market in `state.exit_last` (the price that actually rested, kept or newly
+  placed) and dropped when the position goes flat or flips side; it survives stale or paused runs. A ledger from
+  before the guard falls back to the closing order that rested in the run just before.
+- Every guarded quote is an `exit_guard` event (`action` held / step / wider, `wanted_px`, `px`, `prev_px`,
+  `windows`) and an "Exit guard" line in `reports/latest.md`, e.g. `#91871 exit guard: held bid at 32.8c (wanted
+  51.3c; US open first 30 min)`. `exit_guard_enabled: false` turns it off (the report then says OFF).
+
+Replay of runs 96-100 with the logged fair values and books (`tests/test_exit_guard.py`), starting from run 95's
+28.0c bid: 30.6c, 33.6c (step-limited from 37.8c), 32.8c, 32.8c (held from 43.9c), **32.8c at run 100 instead
+of 51.3c**, so the 41-42c prints would not have filled it. With the US-open window off, the step limit alone gives
+35.8c and 38.8c at runs 99-100.
 
 ## Headline tripwire
 
