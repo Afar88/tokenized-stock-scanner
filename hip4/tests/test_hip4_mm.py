@@ -16,7 +16,7 @@ sys.path.insert(0, os.path.dirname(HERE))
 import mm_core as mc  # noqa: E402
 import paper_mm as pm  # noqa: E402
 
-CFG = dict(mc.DEFAULT_CONFIG)
+CFG = dict(mc.DEFAULT_CONFIG, headline_tripwire_enabled=False)  # stay offline even with a local Gemini key
 CFG1 = dict(CFG, max_markets=1)    # one market at a time (the older end-to-end flows)
 # the rules before 2026-12-29 ($10 minimum on every order, top-up rescue on): kept as regressions for the flags
 LEGACY = dict(CFG, min_order_usd=10.0, sell_min_usd=10.0, open_target_usd=11.0, max_exposure_usd=20.0,

@@ -1,41 +1,56 @@
 name: HIP-4 paper market-maker
 
-# One PAPER run of the HIP-4 outcome-market maker (hip4/). Read-only public data:
-# no keys, no wallet, no orders. Triggered every ~10 minutes by an outside timer
+# One PAPER run of the HIP-4 outcome-market maker (hip4/). Public market data,
+# optional Gemini headline checks, no wallet or real orders. Triggered by an outside timer
 # (cron-job.org -> workflow_dispatch), so there is deliberately no schedule here.
 # Ledger + reports live on the orphan branch `hip4-data`. See hip4/README.md.
 on:
   workflow_dispatch:
+  pull_request:
+    paths:
+      - 'hip4/**'
+      - '.github/workflows/hip4-paper.yml'
 
 permissions:
-  contents: write   # push the hip4-data branch
-
-concurrency:
-  group: hip4-paper
-  cancel-in-progress: false
+  contents: read
 
 jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Offline tests (fake data)
+        run: python3 -m unittest discover -s hip4/tests
+
   paper:
+    if: github.event_name == 'workflow_dispatch'
+    needs: tests
+    permissions:
+      contents: write   # push the hip4-data branch on main only
+    concurrency:
+      group: hip4-paper-${{ github.ref }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 8
     env:
       PYTHONUNBUFFERED: "1"
     steps:
-      - name: Check out main
+      - name: Check out the tested revision
         uses: actions/checkout@v4
-        with:
-          ref: main
-
-      - name: Offline tests (fake data)
-        run: python3 -m unittest discover -s hip4/tests
 
       - name: Restore ledger from hip4-data
         run: bash hip4/data_branch.sh restore hip4-data
 
       - name: Paper run (fills, settlement, quotes, reports)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: python3 hip4/paper_mm.py --data-dir hip4-data
 
       - name: Save ledger + reports to hip4-data
+        if: github.ref == 'refs/heads/main'
         run: |
           if [ -n "$(ls -A hip4-data 2>/dev/null)" ]; then
             bash hip4/data_branch.sh save hip4-data
