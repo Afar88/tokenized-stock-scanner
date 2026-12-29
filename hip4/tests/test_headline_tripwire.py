@@ -226,7 +226,7 @@ class HeadlineTripwire(unittest.TestCase):
 
     def test_only_quoted_markets_and_eligible_replacements(self):
         self.feed = MultiMarketFeed()
-        self.cfg.update(rules_enabled=False)
+        self.cfg.update(rules_enabled=False, max_markets=3)     # 4 eligible markets, 3 slots: NVDA is the replacement
         self.google = rss()
         self.assertEqual(self.run_at()["markets"], [90905, 90902, 90903])
         self.assertEqual(len(self.feeds), 4)  # three searches and one shared CoinDesk fetch

@@ -27,9 +27,9 @@ measure, on paper, whether quoting survives adverse selection.
 
 ## Rules (all in `DEFAULT_CONFIG`, override with `--config my.json`)
 
-- **Capital** $30 paper, up to 3 markets at once (`max_markets`), one bot state per market. Opening quotes aim at
+- **Capital** $30 paper, up to 8 markets at once (`max_markets`), one bot state per market. Opening quotes aim at
   $3 each (`open_target_usd`, `ceil(3 / price)` whole shares; down to the $1 buy minimum when the budget is short).
-  At most 2 resting orders per market, $10 cap per market (cost basis + new buying order, `max_exposure_usd`) and
+  At most 2 resting orders per market, $5 cap per market (cost basis + new buying order, `max_exposure_usd`) and
   $30 across all markets (cost basis of every position + every resting buying order, `max_total_exposure_usd`, and
   never more than paper cash). Markets are filled in ranking order, so a squeezed budget shrinks the last one.
 - **Order minimums** (`min_order_usd` = 1 for buys, `sell_min_usd` = 0 for closing sells): checked 29 Dec 2026 from
@@ -40,7 +40,7 @@ measure, on paper, whether quoting survives adverse selection.
 - **Markets:** daily crypto price binaries (protocol "Recurring" SOL, then ETH, then BTC; deployer crypto binaries
   that expire within 36h come after the Recurring one of the same coin), then single-price stock/index binaries on
   `xyz:` perps by volume. Mid 12-88c, at least 6h to expiry (fox VWAP dailies: `min_hours_to_expiry_fox`, 4h in the
-  batch run, 1h in the daemon), at least $500 24h volume (YES + NO coin). Fox markets never get opening quotes in
+  batch run, 1h in the daemon), at least $200 24h volume (YES + NO coin). Fox markets never get opening quotes in
   their last `fox_no_open_min` (60) minutes.
   Skipped: touch, averaged-price (VWAP / `fox` venue), sports, range/scalar, external-feed, Fed and fallback legs.
   Held markets are worked first (and always, even past `max_markets`), then the top-ranked others.
@@ -181,7 +181,7 @@ at or above `headline_min_confidence`.
 | `headline_pause_min` | `60` | Pause length, from detection, not publication |
 | `headline_cap_min` | `180` | At most one headline pause per underlying per this window (measured from the last pause start) ... |
 | `headline_override_confidence` | `0.95` | ... unless a new flag reaches this confidence (it then starts a fresh pause) |
-| `headline_max_calls` | `10` | Total Gemini attempts per run, shared across assets, newest titles first |
+| `headline_max_calls` | `16` | Total Gemini attempts per run, shared across assets, newest titles first |
 
 SQLite records links in `headline_seen` when submitted or skipped as stale/undated, even on a failed call. For a title
 naming multiple candidate or resting assets, one call requests an array of separate verdicts, one per matching ticker.
