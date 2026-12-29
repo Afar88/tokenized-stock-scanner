@@ -130,6 +130,7 @@ class Feed:
 # ---------------------------------------------------------------- ledger helpers
 class Ledger:
     def __init__(self, path):
+        self.dirty = set()      # state keys written since open (the daemon's light ticks look at this)
         self.db = sqlite3.connect(path)
         self.db.executescript(SCHEMA)
         gr.ensure_schema(self.db)
@@ -152,12 +153,14 @@ class Ledger:
         if self.get("schema_version", 1) < self.SCHEMA_VERSION:
             self.put("schema_version", self.SCHEMA_VERSION)
         self.db.commit()
+        self.dirty.clear()
 
     def get(self, k, default=None):
         r = self.db.execute("SELECT value FROM state WHERE key=?", (k,)).fetchone()
         return json.loads(r[0]) if r else default
 
     def put(self, k, v):
+        self.dirty.add(k)
         self.db.execute("INSERT OR REPLACE INTO state VALUES (?,?)", (k, json.dumps(v)))
 
     def positions(self):
@@ -256,7 +259,21 @@ def settle_yes(feed, spec, now):
 
 
 # ---------------------------------------------------------------- one run
-def run(data_dir, cfg, feed=None, now=None, log=print):
+# state keys whose change must be saved even on a daemon "light" tick that changed nothing else
+LIGHT_KEEP_KEYS = ("earnings_cache", "shock_until", "learning", "headline_pause:")
+# events that make a light tick worth saving
+LIGHT_KEEP_EVENTS = {"fill", "settle", "quote", "cancel", "drawdown_pause", "drawdown_resume", "shock_breaker",
+                     "headline_pause", "self_grading"}
+
+
+def run(data_dir, cfg, feed=None, now=None, log=print, light=False, only=None, grade=True, reports=True,
+        headlines=True):
+    """One run. The batch job calls it with the defaults. The daemon (hip4/daemon.py) calls it every few seconds:
+      light=True    roll the ledger back (and write no events / reports) when the tick changed nothing worth keeping:
+                    no fill, settlement, new or cancelled quote, pause, new peak or cached lookup
+      only={oids}   work only these not-held markets (the last market selection) and skip the competition filter
+      grade/reports/headlines=False  skip self-grading, the report files and the RSS/Gemini scan (pauses already
+                    saved in the ledger still apply)"""
     feed = feed or Feed()
     os.makedirs(os.path.join(data_dir, "reports"), exist_ok=True)
     L = Ledger(os.path.join(data_dir, "hip4_paper.sqlite"))
@@ -358,8 +375,8 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
         if not held:
             if spec["expiry"] <= now:
                 pre = "expired"
-            elif (spec["expiry"] - now) / 3600 < cfg["min_hours_to_expiry"]:
-                pre = f"under {cfg['min_hours_to_expiry']:g}h to expiry"
+            elif (spec["expiry"] - now) / 3600 < mc.min_hours_to_expiry(spec, cfg):
+                pre = f"under {mc.min_hours_to_expiry(spec, cfg):g}h to expiry"
             elif v24(oid) < cfg["min_vol24_usd"]:
                 pre = f"24h volume < ${cfg['min_vol24_usd']:,.0f}"
             elif spec["stock"] and not cfg["include_stocks"]:
@@ -391,6 +408,7 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
 
     # ---- 4. drawdown
     st = dict(peak_equity=L.get("peak_equity"), pause_until=L.get("pause_until"))
+    peak0 = st["peak_equity"] or 0.0
     dd = mc.drawdown_check(st, equity, now, cfg)
     L.put("peak_equity", st["peak_equity"]); L.put("pause_until", st["pause_until"])
     if dd == "triggered":
@@ -408,7 +426,7 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
     resting_specs = {oid: L.spec(oid)[0] for oid in resting}
     underlyings = {spec["underlying"] for spec, _ in cands.values()}
     underlyings.update(spec["underlying"] for spec in resting_specs.values() if spec)
-    tripwire = Tripwire(L, cfg, clock, ev, underlyings)
+    tripwire = Tripwire(L, cfg, clock, ev, underlyings, scan=headlines)
     headline_blocks = set()
     # exit guard memory: last closing-quote price per held market, dropped once the position is flat or flips side
     exit_last = {k: v for k, v in (L.get("exit_last", {}) or {}).items()
@@ -442,7 +460,9 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
     else:
         held = [oid for oid in positions if oid in cands]
         rest = sorted([oid for oid in cands if oid not in positions], key=lambda oid: mc.candidate_rank(cands[oid][0], v24(oid), cfg))
-        if cfg.get("comp_enabled", True):
+        if only is not None:
+            rest = [oid for oid in rest if oid in only]
+        elif cfg.get("comp_enabled", True):
             rest, comp_info = competition_filter(feed, cfg, rest, cands, book, v24, now, now_ms, skip, ev)
         total_exp = sum(mc.exposure(p) for p in positions.values())
         reserved = 0.0     # buying notional of the orders already kept / placed this run, all markets
@@ -476,6 +496,12 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
                     worked[oid] = dict(oid=oid, spec=spec, state="hold to settlement", pos=p, want=[], keep=[], place=[], fair=None, notes=[])
                 else:
                     skip(oid, "past quote cutoff")
+                continue
+            # fox VWAP dailies: no new opening quotes (or top-ups) in the last fox_no_open_min minutes
+            fox_late = mc.is_fox(spec) and spec["expiry"] - now < cfg.get("fox_no_open_min", 60) * 60
+            if fox_late and not is_held:
+                skip(oid, f"fox: under {cfg.get('fox_no_open_min', 60):g} min to expiry, no opening quotes",
+                     "fox: last hour, no opening quotes")
                 continue
             # market-type rules: US hours / earnings / macro releases / shock breaker block opening quotes only
             rule_block, extra_w = (rule_check(L, feed, cfg, oid, spec, b, now, ev, rule_cache) if cfg.get("rules_enabled", True)
@@ -535,6 +561,8 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
                 continue
             if rule_block or oid in headline_blocks:
                 want = [d for d in want if d["purpose"] == "reduce"]      # no top-up while a rule blocks opening
+            if fox_late:
+                want = [d for d in want if d["purpose"] == "reduce"]      # fox: closing quotes only in the last hour
             guard = exit_guard(L, cfg, oid, spec, p, want, now, headline_blocks, exit_last, run_id) if is_held else None
             if not is_held and not want:
                 skip(oid, "no quotes fit: " + ("; ".join(notes) or "none"), "no quotes fit the budget/caps")
@@ -607,7 +635,13 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
                prev_px=g["prev"], windows=g["windows"], text=g["text"])
         red = next((q for q in m["quotes"] if q["purpose"] == "reduce"), None)
         if red and oid in positions:
-            exit_last[str(oid)] = dict(side=red["side"], px=red["px"], pos_side=positions[oid]["side"], run_id=run_id, ts=now)
+            old = exit_last.get(str(oid))
+            iv = cfg.get("exit_step_interval_sec", 0) or 0
+            # the anchor the next step is measured from: every run in batch mode; in the daemon at most every iv s,
+            # unless the side changed or the quote backed off (a less aggressive anchor is always safe)
+            if (iv <= 0 or not old or old.get("side") != red["side"] or old.get("pos_side") != positions[oid]["side"]
+                    or now - (old.get("ts") or 0) >= iv or mc.more_aggressive(red["side"], old["px"], red["px"])):
+                exit_last[str(oid)] = dict(side=red["side"], px=red["px"], pos_side=positions[oid]["side"], run_id=run_id, ts=now)
     if data_ok:
         L.put("exit_last", exit_last)
     resting_now = kept + posted
@@ -642,7 +676,8 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
     # ---- 6a. self-grading + gated tuning (never breaks the run: errors go to the event log)
     grade_sum = {}
     try:
-        grade_sum = gr.grade(L, feed, cfg, now, run_id, ev, outs=outs, settle_fn=settle_yes)
+        if grade:
+            grade_sum = gr.grade(L, feed, cfg, now, run_id, ev, outs=outs, settle_fn=settle_yes)
         if grade_sum.get("new_fills") or grade_sum.get("graded") or grade_sum.get("calibrated"):
             ev("self_grading", **{k: v for k, v in grade_sum.items() if k != "changes"})
     except Exception:
@@ -654,21 +689,32 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
     ev("run", run_id=run_id, status=status, market=chosen, markets=list(worked), quotes_new=quotes_posted, quotes_kept=len(kept),
        fills=nfills, equity=round(equity, 4), cash=round(cash, 4), realized=round(realized_tot, 4), unrealized=round(unreal, 4),
        fees=round(fees_tot, 6), skips=top_skips)
+    changed = bool(nfills or run_settles or posted or n_cancel or dd in ("triggered", "resumed")
+                   or (st["peak_equity"] or 0.0) > peak0 + 1e-9
+                   or any(e["kind"] in LIGHT_KEEP_EVENTS for e in events)
+                   or any(k.startswith(LIGHT_KEEP_KEYS) for k in L.dirty))
+    persisted = not light or changed
+    if not persisted:
+        L.db.rollback()     # nothing happened: keep the ledger (and the report tables) small
+        L.db.close()
+        return dict(run_id=None, status=status, market=chosen, markets=list(worked), quotes=resting_now, new_quotes=posted,
+                    kept_quotes=kept, fills=nfills, equity=equity, skips=top_skips, persisted=False, positions=len(positions))
     L.db.commit()
     with open(ev_path, "a") as f:
         for e in events:
             f.write(json.dumps(e) + "\n")
-    write_reports(L, data_dir, cfg, now, dict(run_id=run_id, status=status, worked=worked, fills=run_fills, settles=run_settles,
-                                                positions=positions, cash=cash, inv_value=inv_value, equity=equity,
-                                                realized=realized_tot, unreal=unreal, fees=fees_tot, note=note, skips=top_skips,
-                                                dd=dd, outs=outs, posted=posted, kept=kept, comp=comp_info))
+    if reports:
+        write_reports(L, data_dir, cfg, now, dict(run_id=run_id, status=status, worked=worked, fills=run_fills, settles=run_settles,
+                                                  positions=positions, cash=cash, inv_value=inv_value, equity=equity,
+                                                  realized=realized_tot, unreal=unreal, fees=fees_tot, note=note, skips=top_skips,
+                                                  dd=dd, outs=outs, posted=posted, kept=kept, comp=comp_info))
     L.db.close()
     if tripwire.checked:
         errors = sum(e["kind"] == "headline_error" for e in events)
         log(f"headlines: assets={len(tripwire.checked)} calls={tripwire.calls} paused={len(headline_blocks)} errors={errors}")
     log(f"run {run_id}: {status} markets={list(worked)} new={quotes_posted} kept={len(kept)} fills={nfills} equity={equity:.4f}")
     return dict(run_id=run_id, status=status, market=chosen, markets=list(worked), quotes=resting_now, new_quotes=posted,
-                kept_quotes=kept, fills=nfills, equity=equity, skips=top_skips)
+                kept_quotes=kept, fills=nfills, equity=equity, skips=top_skips, persisted=True, positions=len(positions))
 
 
 def competition_filter(feed, cfg, rest, cands, book, v24, now, now_ms, skip, ev):
@@ -1023,12 +1069,22 @@ def load_config(path):
     return cfg
 
 
+def batch_disabled(cfg, env=None):
+    """Handover to hip4/daemon.py: when the daemon owns the ledger the batch run must not also write it.
+    Set env HIP4_BATCH_DISABLED=true (the workflow maps the repo variable of the same name) or config batch_disabled."""
+    v = str((os.environ if env is None else env).get("HIP4_BATCH_DISABLED", "")).strip().lower()
+    return v in ("1", "true", "yes", "on") or bool(cfg.get("batch_disabled"))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--data-dir", default="hip4-data")
     ap.add_argument("--config", help="JSON file overriding mm_core.DEFAULT_CONFIG keys")
     a = ap.parse_args()
     cfg = load_config(a.config)
+    if batch_disabled(cfg):
+        print("HIP4_BATCH_DISABLED is set: the daemon owns the ledger, so this batch run writes nothing")
+        return 0
     try:
         run(a.data_dir, cfg)
     except Exception:

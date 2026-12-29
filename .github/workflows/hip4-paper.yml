@@ -25,8 +25,18 @@ jobs:
       - name: Offline tests (fake data)
         run: python3 -m unittest discover -s hip4/tests
 
+  # Handover to the server daemon (hip4/daemon.py): when it owns the ledger, set the repository variable
+  # HIP4_BATCH_DISABLED=true (Settings -> Secrets and variables -> Actions -> Variables) and this job is skipped,
+  # so the batch run never writes hip4-data at the same time. paper_mm.py also refuses to run with that env set.
+  batch-disabled:
+    if: github.event_name == 'workflow_dispatch' && vars.HIP4_BATCH_DISABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - run: echo "HIP4_BATCH_DISABLED=true - the server daemon owns the ledger; batch paper run skipped."
+
   paper:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && vars.HIP4_BATCH_DISABLED != 'true'
     needs: tests
     permissions:
       contents: write   # push the hip4-data branch on main only
@@ -47,6 +57,7 @@ jobs:
       - name: Paper run (fills, settlement, quotes, reports)
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          HIP4_BATCH_DISABLED: ${{ vars.HIP4_BATCH_DISABLED }}
         run: python3 hip4/paper_mm.py --data-dir hip4-data
 
       - name: Save ledger + reports to hip4-data
