@@ -93,6 +93,35 @@ DEFAULT_CONFIG = {
     "learn_vol_min": 0.3,
     "learn_vol_max": 0.7,
     "learn_vol_step": 0.05,                 # at most one step per UTC day per market type
+    # ---- market-type trading rules (hip4/market_rules.py, added 2026-12-29). Each one blocks OPENING quotes and
+    # top-ups only; closing quotes on a held position are always allowed. Logged as skip reasons.
+    "rules_enabled": True,
+    # a) US regular hours for stock/index markets (xyz:* underlyings), NYSE holiday / early-close table
+    "us_hours_classes": ["single_stock", "index", "other"],   # underlying classes held to 09:30-16:00 ET (all xyz:*)
+    "us_open_extra_width": 0.005,           # +0.5c half-width ...
+    "us_open_extra_width_min": 30,          # ... in the first 30 min after the open
+    "calendar_out_of_range_blocks": True,   # a date outside the built-in NYSE / macro tables blocks (fail safe)
+    # b) earnings (single stocks only)
+    "earnings_enabled": True,
+    "earnings_pre_hours": 48.0,
+    "earnings_post_hours": 24.0,
+    "earnings_date_slack_days": 1,          # an estimated (unverified) date is widened by a day each way
+    "earnings_unknown_blocks": True,        # no date known => blocked
+    "earnings_cache_hours": 12.0,           # earnings lookups are cached in the ledger this long
+    # c) scheduled US macro releases (crypto and index markets)
+    "macro_classes": ["crypto", "index"],
+    "macro_pause_before_min": 30,
+    "macro_pause_after_min": 30,
+    "macro_event_kinds": ["FOMC decision", "FOMC minutes", "CPI", "NFP", "PPI", "PCE", "GDP advance", "Retail Sales"],
+    # d) shock breaker for unscheduled news (every market)
+    "shock_enabled": True,
+    "shock_window_min": 10,                 # underlying perp move measured over the last 10 min of 1m candles
+    "shock_move_crypto": 0.010,             # 1.0%
+    "shock_move_stock": 0.006,              # 0.6% for stock / index / other xyz underlyings
+    "shock_spread_mult": 2.0,               # outcome book spread > 2x its recent median
+    "shock_spread_lookback_min": 120,       # median of our snapshots of this book over the last 2h ...
+    "shock_spread_min_samples": 3,          # ... needing at least 3 of them
+    "shock_pause_min": 30,                  # opening quotes off on that market for 30 min
 }
 
 SKIP_TYPES_PREFIX = ("template:sports", "template:priceTouch", "template:scalarPrice",

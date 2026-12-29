@@ -510,8 +510,9 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(sorted(q["purpose"] for q in r["quotes"]), ["open", "open"])
 
     def test_stuck_19_no_ledger_rescued_and_closed(self):
-        """Regression on a ledger shaped like hip4-data at 02:33 UTC: 19 NO @ 54.3c on #91871, cash $19.683 (LEGACY rules)."""
-        CFG = LEGACY
+        """Regression on a ledger shaped like hip4-data at 02:33 UTC: 19 NO @ 54.3c on #91871, cash $19.683 (LEGACY rules).
+        02:33 UTC is outside US hours, so the market-type rules (which block top-ups) are off for this regression."""
+        CFG = dict(LEGACY, rules_enabled=False)
         f = FakeFeed()
         o = stock(**XYZ)
         f.outcomes = [o]; f.vol = {"#918710": 5000.0}

@@ -33,6 +33,7 @@ from datetime import datetime, timezone
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mm_core as mc  # noqa: E402
 import grading as gr  # noqa: E402
+import market_rules as mr  # noqa: E402
 
 API = "https://api.hyperliquid.xyz/info"
 YEAR = 365 * 86400
@@ -108,6 +109,9 @@ class Feed:
 
     def trades(self, coin):
         return post({"type": "recentTrades", "coin": coin}) or []
+
+    def earnings(self, symbol):
+        return mr.fetch_earnings(symbol)
 
     def candles(self, coin, interval, start_ms, end_ms):
         key = (coin, interval, start_ms // 60000, end_ms // 60000)
@@ -356,6 +360,7 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
         total_exp = sum(mc.exposure(p) for p in positions.values())
         reserved = 0.0     # buying notional of the orders already kept / placed this run, all markets
         slots, evaluated = 0, 0
+        rule_cache = {}
 
         def skip(oid, why, key=None):
             skip_reasons[key or why] = skip_reasons.get(key or why, 0) + 1
@@ -389,6 +394,13 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
                 else:
                     skip(oid, "past quote cutoff")
                 continue
+            # market-type rules: US hours / earnings / macro releases / shock breaker block opening quotes only
+            rule_block, extra_w = (rule_check(L, feed, cfg, oid, spec, b, now, ev, rule_cache) if cfg.get("rules_enabled", True)
+                                   else (None, 0.0))
+            if rule_block and not is_held:
+                skip(oid, rule_block[1], rule_block[0]); continue
+            if rule_block:
+                note.append(f"#{oid} {rule_block[1]}: closing quotes only")
             if not is_held:
                 evaluated += 1
                 if evaluated > cfg.get("max_new_market_evals", 12):
@@ -415,7 +427,7 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
             two_sided = b.get("bid") is not None and b.get("ask") is not None
             mid = (b["bid"] + b["ask"]) / 2 if two_sided else None
             spread = b["ask"] - b["bid"] if not bad else None   # a placeholder spread would blow up the width
-            w = max(cfg["min_half_width"], mc.half_width(spread, fv["band"], cfg) * lp["width_mult"])
+            w = max(cfg["min_half_width"], mc.half_width(spread, fv["band"], cfg) * lp["width_mult"]) + extra_w
             if bad:
                 skip_reasons[f"held market: {bad} (reduce only)"] = skip_reasons.get(f"held market: {bad} (reduce only)", 0) + 1
                 note.append(f"#{oid} {bad}: no opening quotes or top-ups, reduce only; we leave it once flat")
@@ -432,6 +444,8 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
                 continue
             budget = max(0.0, min(cash - reserved, cfg.get("max_total_exposure_usd", cfg["capital_usd"]) - total_exp - reserved))
             want, notes = mc.desired_orders(spec, p, fv["fair"], w, b, budget, cfg, book_ok=bad is None)
+            if rule_block:
+                want = [d for d in want if d["purpose"] == "reduce"]      # no top-up while a rule blocks opening
             if not is_held and not want:
                 skip(oid, "no quotes fit: " + ("; ".join(notes) or "none"), "no quotes fit the budget/caps")
                 continue
@@ -519,7 +533,7 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
         ev("grading_error", error=traceback.format_exc()[-1200:])
     top_skips = dict(sorted(skip_reasons.items(), key=lambda kv: -kv[1])[:8])
     for k, v in skip_reasons.items():   # always show the book-guard counts, even when outside the top 8
-        if "book" in k or "spread" in k:
+        if "book" in k or "spread" in k or k.startswith(RULE_KEYS):
             top_skips.setdefault(k, v)
     ev("run", run_id=run_id, status=status, market=chosen, markets=list(worked), quotes_new=quotes_posted, quotes_kept=len(kept),
        fills=nfills, equity=round(equity, 4), cash=round(cash, 4), realized=round(realized_tot, 4), unrealized=round(unreal, 4),
@@ -536,6 +550,91 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
     log(f"run {run_id}: {status} markets={list(worked)} new={quotes_posted} kept={len(kept)} fills={nfills} equity={equity:.4f}")
     return dict(run_id=run_id, status=status, market=chosen, markets=list(worked), quotes=resting_now, new_quotes=posted,
                 kept_quotes=kept, fills=nfills, equity=equity, skips=top_skips)
+
+
+RULE_KEYS = ("US hours", "earnings", "macro", "shock breaker", "calendar")
+
+
+def rule_check(L, feed, cfg, oid, spec, book, now, ev, cache):
+    """((skip key, detail) or None, extra half-width) for this market now. Blocks opening quotes only."""
+    und = spec["underlying"]
+    cls = mr.underlying_class(und)
+    extra = 0.0
+    # a) US regular hours for stock/index markets
+    if spec.get("stock") and cls in cfg.get("us_hours_classes", []):
+        ses = mr.us_session(now)
+        if not ses["known"] and cfg.get("calendar_out_of_range_blocks", True):
+            return ("calendar: NYSE table out of range", "NYSE calendar has no table for this year"), 0.0
+        if not ses["is_open"]:
+            return (f"US hours: {ses['reason']}", f"outside US regular hours ({ses['reason']})"), 0.0
+        if ses["minutes_since_open"] is not None and ses["minutes_since_open"] < cfg.get("us_open_extra_width_min", 30):
+            extra = cfg.get("us_open_extra_width", 0.0)
+    # b) earnings (single stocks)
+    if cls == "single_stock" and cfg.get("earnings_enabled", True):
+        t = mr.ticker_of(und)
+        if t not in cache:
+            ec = L.get("earnings_cache", {}) or {}
+            hit = ec.get(t)
+            if hit and now - hit.get("ts", 0) < cfg.get("earnings_cache_hours", 12) * 3600 and hit.get("ok"):
+                info = hit
+            else:
+                fn = getattr(feed, "earnings", None)
+                info = fn(t) if fn else None
+                if info is not None:
+                    ec[t] = dict(info, ts=now); L.put("earnings_cache", ec)
+            cache[t] = info
+        why = mr.earnings_block(cache[t], now, cfg)
+        if why:
+            key = "earnings: blackout" if "blackout" in why else "earnings: date unknown"
+            return (key, f"{mr.ticker_of(und)} {why}"), 0.0
+    # c) scheduled macro releases
+    if cls in cfg.get("macro_classes", []):
+        why = mr.macro_block(now, cfg)
+        if why:
+            return ("macro: release window" if why.startswith("macro release") else "calendar: macro table out of range", why), 0.0
+    # d) shock breaker
+    if cfg.get("shock_enabled", True):
+        sh = L.get("shock_until", {}) or {}
+        cur = sh.get(str(oid))
+        if cur and now < cur[0]:
+            return ("shock breaker: pause", f"shock breaker until {datetime.fromtimestamp(cur[0], timezone.utc):%H:%M} UTC ({cur[1]})"), 0.0
+        trip = None
+        win = cfg["shock_window_min"]
+        ck = ("perp", und)
+        if ck not in cache:
+            now_ms = int(now * 1000)
+            cache[ck] = mr.perp_move(feed.candles(und, "1m", now_ms - int((win + 1) * 60000), now_ms), now, win)
+        mv, thr = cache[ck], mr.shock_threshold(cls, cfg)
+        if mv is not None and mv > thr + 1e-12:
+            trip = f"{und} perp moved {mv*100:.2f}% in {win:g} min (> {thr*100:g}%)"
+        if trip is None and book and book.get("bid") is not None and book.get("ask") is not None:
+            rec = [r[0] for r in L.db.execute("SELECT book_ask-book_bid FROM marks WHERE outcome=? AND ts>=? AND ts<? "
+                                               "AND book_bid IS NOT NULL AND book_ask IS NOT NULL",
+                                               (oid, now - cfg["shock_spread_lookback_min"] * 60, now))]
+            r = mr.spread_jump(book["ask"] - book["bid"], rec, cfg)
+            if r:
+                trip = f"book spread {(book['ask']-book['bid'])*100:.1f}c is {r:.1f}x its recent median"
+        if trip:
+            until = now + cfg["shock_pause_min"] * 60
+            sh[str(oid)] = [until, trip]
+            L.put("shock_until", {k: v for k, v in sh.items() if v[0] > now})
+            ev("shock_breaker", outcome=oid, reason=trip, until=datetime.fromtimestamp(until, timezone.utc).isoformat())
+            return ("shock breaker: tripped", f"shock breaker: {trip}; opening quotes off for {cfg['shock_pause_min']:g} min"), 0.0
+    return None, extra
+
+
+def rules_line(cfg, now, L):
+    """One report line: US session, next macro release, active shock pauses."""
+    ses = mr.us_session(now)
+    us = "open" if ses["is_open"] else f"closed ({ses['reason']})"
+    nxt = next(((n, t) for n, t in mr.MACRO_EVENTS if t + cfg["macro_pause_after_min"] * 60 >= now
+                and (not cfg.get("macro_event_kinds") or n in cfg["macro_event_kinds"])), None)
+    nx = (f"{nxt[0]} {datetime.fromtimestamp(nxt[1], timezone.utc).astimezone(mr.ET):%Y-%m-%d %H:%M} ET" if nxt else "none in table")
+    sh = {k: v for k, v in (L.get("shock_until", {}) or {}).items() if v[0] > now}
+    shs = "; ".join(f"#{k} until {datetime.fromtimestamp(v[0], timezone.utc):%H:%M} UTC ({v[1]})" for k, v in sh.items()) or "none"
+    return (f"- **Trading rules:** {'on' if cfg.get('rules_enabled', True) else 'OFF'}; US regular session {us}; "
+            f"next macro release {nx} (crypto/index pause ±{cfg['macro_pause_before_min']:g}/{cfg['macro_pause_after_min']:g} min); "
+            f"shock pauses: {shs}")
 
 
 def quotes_str(qs):
@@ -565,7 +664,8 @@ def write_reports(L, data_dir, cfg, now, r):
     lines += [f"- **Inventory:** " + ("; ".join(f"#{k} {pos_str(v)}" for k, v in r["positions"].items()) or "flat"),
               f"- **Equity:** ${r['equity']:,.2f} vs ${cap:,.2f} start ({usd(r['equity'] - cap)}); cash ${r['cash']:,.2f}, inventory ${r['inv_value']:,.2f}",
               f"- **PnL:** realized {usd(r['realized'])} (after fees), unrealized {usd(r['unreal'])}; fees paid ${r['fees']:,.4f}",
-              f"- **Drawdown guard:** {r['dd']}"]
+              f"- **Drawdown guard:** {r['dd']}",
+              rules_line(cfg, now, L)]
     if r["note"]:
         lines.append("- **Notes:** " + "; ".join(r["note"]))
     if r["worked"]:
