@@ -34,7 +34,7 @@ DEFAULT_CONFIG = {
     "max_markets": 3,               # markets worked at once (held markets count; a held market is always worked)
     "max_new_market_evals": 12,     # how many not-held markets get a model evaluation per run
     "requote_tolerance": 0.005,     # keep a resting paper order if the new desired price is within 0.5c (same side and purpose)
-    "crypto_priority": ["SOL", "ETH", "BTC"],
+    "crypto_priority": ["SOL", "ETH", "BTC", "HYPE"],
     "crypto_max_hours": 36.0,       # a crypto binaryPrice counts as "daily" if it expires within this
     "include_stocks": True,         # single-price stock/index binaries on xyz perps
     "mid_min": 0.12,
@@ -60,6 +60,9 @@ DEFAULT_CONFIG = {
     "taker_fee": 0.0007,
     "settle_fee": "taker",          # settlement pays the taker rate on the payout
     "fee_mult_override": None,      # None = max(1, 2 x deployerFeeScale) from live outcomeMeta
+    # a third-party venue (e.g. "fox") that publishes NO deployerFeeScale: charge this multiplier on closing /
+    # settlement fees (conservative 2x; Outfox advertises a 0% deployer fee, which would be 1x)
+    "third_party_fee_mult_default": 2.0,
     "fill_size_frac": 0.5,          # a print through our price fills at most half its size
     "stale_sec": 120,               # books / mark older than 2 min => no quotes in that market this run
     "settle_delay_sec": 120,        # wait this long after expiry before settling
@@ -133,6 +136,31 @@ DEFAULT_CONFIG = {
     "exit_guard_extra_width": 0.02,         # volatile window, no previous closing quote: post at least 2c wider than normal
     "exit_max_step_c": 3.0,                 # in CENTS: a closing quote moves at most 3c more aggressive per run (any run)
     "exit_guard_expiry_min": 30,            # under 30 min to expiry the guard is off (old behaviour)
+    # ---- Outfox ("fox") binaryPrice markets (added 2026-12-29). They settle on a 60 s average of Outfox's 1 s
+    # size-weighted VWAP of the Hyperliquid perp's trades. Fair value uses the HL perp mid as the reference price
+    # (proxy: outfox.trade is geo-blocked from the sandbox and GitHub runners) and an averaging-adjusted variance.
+    "fox_enabled": True,
+    "fox_default_window_sec": 60,           # when the description has no seconds:N
+    # ---- competition filter (added 2026-12-29; ported from the 2026-12-29 competition study). Per run, from the
+    # outcome's public recentTrades (YES and NO coin) in the last comp_window_hours: skip a not-held market whose
+    # book spread is under comp_min_spread, or where comp_max_competitors or more distinct addresses that are known
+    # multi-market bots or two-sided makers traded. Survivors are ranked by the study's opportunity score.
+    "comp_enabled": True,
+    "comp_min_spread": 0.02,                # 2c
+    "comp_max_competitors": 2,              # skip at >= 2 known-bot / two-sided-maker addresses
+    "comp_window_hours": 6.0,
+    "comp_max_markets": 30,                 # markets scored per run (2 recentTrades calls each)
+    "comp_bots": [                          # 14 multi-market maker bots (>= 10 markets and >= 100 maker fills / 24h)
+        "0x10de7b72b47fdd9d97e3a6cdc2c6285c2b2087e4", "0x2debbf0d7f181082fa9d2985fdc03d00d6484a4b",
+        "0x365cc7ccbd2fe227ceb263b7af3062ed71219d21", "0x3bf39e4677efb07a775437b5e4bd6acf12906858",
+        "0x47953f29af006b8514662a31bac4659f4d3b0759", "0x47aadb4edbbe8b2f2e6f8d89c20ca035495a22e2",
+        "0x6bbcd52539b7c003661cbebff1fbe9c9a2f2cbb2", "0x73513a6ab68a8fdc1a6262a4d34962ee9af8590c",
+        "0x8f53036ee23e7fdc0bc5b04d776465e0b97c4b6e", "0x987cf2a01bb8d065ceac740350cbc88e7823be46",
+        "0x99a4f662c70dbf9019799346fdd798a0851431ba", "0xb75d358448829ad981830805cac9a114a593ea12",
+        "0xddd5d62a333060f95def1de6b4fe6c519459550b", "0xf43ff8c5a3cbb146e2a98a1b3df74243050efba6"],
+    # explicit exclusions (sports / touch / range / scalar are already skipped by type in _spec)
+    "exclude_underlyings": [],              # e.g. ["xyz:CL"]
+    "exclude_same_day_stock": True,         # stock / index / commodity (xyz:*) strikes expiring within 24h: never opened
 }
 
 SKIP_TYPES_PREFIX = ("template:sports", "template:priceTouch", "template:scalarPrice",
@@ -161,6 +189,8 @@ def fee_mult(outcome: dict, cfg: dict = DEFAULT_CONFIG) -> float:
     if cfg.get("fee_mult_override"):
         return float(cfg["fee_mult_override"])
     s = outcome.get("deployerFeeScale")
+    if s is None and outcome.get("venue") not in (None, "", "protocol"):
+        return float(cfg.get("third_party_fee_mult_default", 2.0))   # third-party venue without a published scale
     s = float(s) if s is not None else 0.0
     return max(1.0, 2 * s)   # protocol "Recurring" markets: no scale -> 1x; deployer scale 1.0 -> 2x
 
@@ -177,8 +207,9 @@ def market_skip_reason(o: dict) -> str | None:
     return _spec(o)[1]
 
 
-def _spec(o: dict):
+def _spec(o: dict, cfg: dict = DEFAULT_CONFIG):
     n = o.get("name", "")
+    window, settle = None, None
     if n.startswith(SKIP_TYPES_PREFIX):
         kind = ("sports" if "sports" in n else "touch" if "Touch" in n else "range/scalar" if "scalar" in n or "Named" in n
                 else "external-feed" if "External" in n else "other")
@@ -190,7 +221,18 @@ def _spec(o: dict):
     elif n == "template:binaryPrice":
         und, K, exp = d.get("perp"), d.get("threshold"), parse_time(d.get("time"))
         desc = (o.get("description") or "").lower()
-        if "vwap" in desc or "average" in desc or o.get("venue") == "fox":
+        if o.get("venue") == "fox":
+            if not cfg.get("fox_enabled", True):
+                return None, "fox markets disabled"
+            pd = d.get("priceDescription", "").lower()
+            if "vwap" not in pd:
+                return None, "fox: unknown price source"
+            try:
+                window = float(d.get("seconds") or cfg.get("fox_default_window_sec", 60))
+            except ValueError:
+                return None, "fox: bad averaging window"
+            settle = "fox_vwap"
+        elif "vwap" in desc or "average" in desc:
             return None, "averaged-price settlement"
         daily = None
     else:
@@ -204,8 +246,34 @@ def _spec(o: dict):
     stock = und.startswith("xyz:") or ":" in und
     if daily is None:
         daily = not stock
-    return dict(outcome=o["outcome"], kind=n, underlying=und, strike=K, expiry=exp, daily=daily,
-                stock=stock, venue=o.get("venue", "protocol"), coin=f"#{o['outcome']}0"), None
+    out = dict(outcome=o["outcome"], kind=n, underlying=und, strike=K, expiry=exp, daily=daily,
+               stock=stock, venue=o.get("venue", "protocol"), coin=f"#{o['outcome']}0")
+    if settle:
+        out.update(settle=settle, avg_window_sec=window)
+    return out, None
+
+
+# ---------------------------------------------------------------- averaging window
+def averaged_T(T_years: float, window_sec: float | None) -> float:
+    """Variance time (years) for a settlement price that is the arithmetic average of the path over the last
+    `window_sec` seconds before expiry (Outfox's 60 s VWAP), seen from now with T_years to expiry.
+
+    Brownian path W, window A, time left tau. If tau >= A the average is W(T-A) plus the mean of a fresh
+    Brownian motion over A, so Var = (tau - A) + A/3 = tau - 2A/3. If tau < A part of the window is already
+    fixed and Var = tau^3 / (3 A^2). (Using that variance as sigma^2 * T in the lognormal formula is the usual
+    moment-matching approximation; at 60 s against hours to expiry the change is tiny.)"""
+    if not window_sec or window_sec <= 0 or T_years <= 0:
+        return max(T_years, 0.0)
+    A = window_sec / (365 * 86400)
+    if T_years >= A:
+        return T_years - 2.0 * A / 3.0
+    return T_years ** 3 / (3.0 * A * A)
+
+
+def effective_T(spec: dict, now: float) -> float:
+    """Years of variance left for this market at `now` (averaging-adjusted for fox VWAP markets)."""
+    T = (spec["expiry"] - now) / (365 * 86400)
+    return averaged_T(T, spec.get("avg_window_sec")) if spec.get("settle") == "fox_vwap" else T
 
 
 # ---------------------------------------------------------------- model
@@ -506,6 +574,10 @@ def eligibility(spec: dict | None, reason: str | None, book: dict | None, vol24:
         return f"24h volume ${vol24:,.0f} < ${cfg['min_vol24_usd']:,.0f}"
     if held:
         return None          # a held market is always worked (reduce quotes); paper_mm applies the book guard
+    if spec["underlying"] in (cfg.get("exclude_underlyings") or []):
+        return "excluded underlying (config)"
+    if spec["stock"] and cfg.get("exclude_same_day_stock", True) and spec["expiry"] - now < 24 * 3600:
+        return "same-day stock/index/commodity strike"
     bad = book_problem(book, cfg)
     if bad:
         return bad
@@ -694,3 +766,83 @@ def update_seen(trades: list[dict], seen: list | None) -> list | None:
         if mt == lt:
             tids = sorted(set(tids) | {str(t) for t in (seen[1] or [])})
     return [mt, tids]
+
+
+# ---------------------------------------------------------------- competition filter
+def maker_of(trade: dict, yes_coin: bool = True) -> tuple[str | None, str | None]:
+    """(maker address, maker's side in YES terms 'B' buy / 'A' sell) from a public recentTrades print.
+
+    Hyperliquid prints `side` = the aggressor's side and `users` = [buyer, seller], so the maker is the seller on
+    an aggressive buy ('B') and the buyer on an aggressive sell ('A'). Buying the NO coin is selling YES."""
+    users = trade.get("users") or []
+    if len(users) != 2:
+        return None, None
+    if trade.get("side") == "B":
+        addr, side = users[1], "A"
+    else:
+        addr, side = users[0], "B"
+    if not yes_coin:
+        side = "A" if side == "B" else "B"
+    return str(addr).lower(), side
+
+
+def taker_of(trade: dict) -> str | None:
+    users = trade.get("users") or []
+    if len(users) != 2:
+        return None
+    return str(users[0] if trade.get("side") == "B" else users[1]).lower()
+
+
+def competition(trades_yes: list[dict], trades_no: list[dict], book: dict | None, vol24: float, now_ms: int,
+                cfg: dict = DEFAULT_CONFIG) -> dict:
+    """Lightweight per-run version of the 2026-12-29 competition study (hip4 research, competition.py).
+
+    From the public prints of the last comp_window_hours (YES coin and NO coin, NO prices converted to YES):
+      known_bots        maker addresses in cfg["comp_bots"]
+      two_sided_makers  addresses that made on both sides (bought and sold YES as maker)
+      repeat_two_sided  addresses with >= 2 buys and >= 2 sells in any role
+      competitors       distinct addresses that are a known bot or a two-sided maker
+    opportunity = min(spread_c, 15) * min(1, vol24/200)^0.5 * min(1, takers/3) / (1 + two_sided + bots + 0.5*repeat)
+    skip: spread < comp_min_spread, or competitors >= comp_max_competitors."""
+    t0 = now_ms - int(cfg.get("comp_window_hours", 6.0) * 3600 * 1000)
+    bots = {a.lower() for a in cfg.get("comp_bots") or []}
+    prints = [(t, True) for t in trades_yes or [] if int(t.get("time", 0)) >= t0]
+    prints += [(t, False) for t in trades_no or [] if int(t.get("time", 0)) >= t0]
+    seen = set()
+    msides, roles, takers = {}, {}, set()
+    for t, yes in prints:
+        key = (t.get("hash"), t.get("tid"), yes)
+        if key in seen:
+            continue
+        seen.add(key)
+        m, ms = maker_of(t, yes)
+        if m:
+            msides.setdefault(m, set()).add(ms)
+        tk = taker_of(t)
+        if tk:
+            takers.add(tk)
+        users = [str(u).lower() for u in (t.get("users") or [])]
+        if len(users) == 2:
+            buyer, seller = (users[0], users[1]) if yes else (users[1], users[0])   # in YES terms
+            roles.setdefault(buyer, [0, 0])[0] += 1
+            roles.setdefault(seller, [0, 0])[1] += 1
+    known = {a for a in msides if a in bots}
+    two = {a for a, s in msides.items() if len(s) == 2}
+    rep = {a for a, (b, s) in roles.items() if b >= 2 and s >= 2}
+    comp_addrs = known | two
+    spread = None
+    if book and book.get("bid") is not None and book.get("ask") is not None:
+        spread = book["ask"] - book["bid"]
+    sc = min((spread or 0) * 100, 15.0)
+    comp = len(two) + len(known) + 0.5 * len(rep)
+    score = sc * min(1.0, max(vol24, 0) / 200.0) ** 0.5 * min(1.0, len(takers) / 3.0) / (1.0 + comp)
+    skip = None
+    if spread is None:
+        skip = "competition: no two-sided book"
+    elif spread < cfg.get("comp_min_spread", 0.02) - 1e-9:
+        skip = f"competition: spread under {cfg.get('comp_min_spread', 0.02)*100:g}c"
+    elif len(comp_addrs) >= cfg.get("comp_max_competitors", 2):
+        skip = f"competition: {cfg.get('comp_max_competitors', 2)}+ known-bot/two-sided makers"
+    return dict(score=round(score, 3), spread=spread, prints=len(seen), known_bots=len(known), two_sided=len(two),
+                repeat_two_sided=len(rep), competitors=len(comp_addrs), takers=len(takers),
+                competitor_addrs=sorted(comp_addrs), skip=skip)
