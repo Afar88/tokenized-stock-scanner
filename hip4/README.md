@@ -16,7 +16,8 @@ measure, on paper, whether quoting survives adverse selection.
 | `mm_core.py` | Pure logic and the config (`DEFAULT_CONFIG`): fair value, quote width, selection, fill rule, quote persistence (`reconcile`), expiry cutoffs, inventory, settlement, drawdown |
 | `paper_mm.py` | One run: reads live data, checks fills, settles, re-quotes, writes the ledger and reports |
 | `data_branch.sh` | Restore / save the `hip4-data` orphan branch (one parentless snapshot commit per run) |
-| `tests/test_hip4_mm.py` | Offline tests with fake data |
+| `grading.py` | Self-grading (markouts, calibration) and gated, bounded auto-tuning; the "Self-grading" report section |
+| `tests/test_hip4_mm.py`, `tests/test_grading.py` | Offline tests with fake data |
 | `../.github/workflows/hip4-paper.yml` | `workflow_dispatch` only; an outside cron-job.org timer calls it every ~10 minutes |
 
 ## Rules (all in `DEFAULT_CONFIG`, override with `--config my.json`)
@@ -74,11 +75,33 @@ measure, on paper, whether quoting survives adverse selection.
 - **Stale guard:** if a market's book is older than 2 minutes, or its perp mark is missing, that market's quotes
   are cancelled for the run; the run is `STALE` when no market could be worked.
 
+## Self-grading and auto-tuning (`grading.py`)
+
+Runs at the end of every run (an error there is logged as `grading_error` and never stops the run).
+
+- **Markouts:** every fill gets a `fill_grades` row and four `markouts` rows: +10 / +30 / +60 min after the print
+  that filled us, and at settlement. A timed horizon takes the book mid (and model fair) from the closest run
+  snapshot (`marks`) within 5 / 10 / 15 min (`markout_tolerance_min`), else the outcome coin's closest 1m candle
+  with a trade (a traded price, labelled as such), else it is `missing`. A horizon after expiry uses the settlement
+  value. Markout = signed PnL per share vs our fill price from our side: bid `ref - px`, ask `px - ref`.
+- **Calibration:** for every market we priced that has settled (settle value from our own settlement, else the same
+  1m-candle rule), our last pre-expiry fair, the book mid in that snapshot and the outcome (1/0) go to `calibration`
+  with Brier score and log loss for model vs book, plus the realized-only and book-implied-only fairs.
+- **Auto-tuning** (`learning_enabled`, default on, per market type: crypto daily, crypto binary, stock/index binary):
+  - width multiplier (start 1.0, range 0.8-2.0, at most 0.1 per UTC day) once >= 30 fills have a 30-min markout:
+    +0.1 when the share-weighted average 30-min markout is below -0.5c, -0.1 when above +1c;
+  - realized/book vol blend weight (start 0.5, range 0.3-0.7, at most 0.05 per UTC day) once >= 20 settled markets:
+    toward whichever single-source fair had the lower Brier (by more than 0.002).
+  Every change goes to `tuning_changes`, `events.jsonl` (`tuning_change`) and the reports with its reason. With
+  `learning_enabled` false the run uses x1.0 and the configured vol weight. All thresholds are `learn_*` config keys.
+
 ## Output (branch `hip4-data`)
 
 - `hip4_paper.sqlite`: `runs`, `run_markets` (one row per market worked per run), `orders` (`kept_runs` counts the
   runs an order was kept), `fills`, `positions`, `settlements`, `marks`, `skips`, `markets`, `state`. Older ledgers
-  are migrated in place on open (new columns added, nothing reset; `state.schema_version` = 2).
+  are migrated in place on open (new columns and tables added, nothing reset; `state.schema_version` = 3). Grading
+  tables: `fill_grades`, `markouts`, `market_outcomes`, `calibration`, `tuning_changes`; `state.learning` holds the
+  learned parameters.
 - `events.jsonl`: one line per quote, fill, settlement, cancel, pause, run summary and error
 - `reports/latest.md`: the last run: a per-market table (state, fair, book, quotes new/kept, position, cost basis,
   buying cash reserved), the model per market, inventory, equity, PnL, why markets were skipped
@@ -107,4 +130,6 @@ GitHub: Actions -> **HIP-4 paper market-maker** -> Run workflow, or
   Hyperliquid's docs, which give no outcome order-size rule.
 - A kept paper order is assumed to keep resting for as long as the bot keeps it; fills still need a print through
   our price, so queue position is ignored either way.
+- Self-grading: several fills from one print are graded separately (correlated); snapshots are only every ~10 min,
+  so a +10 min markout can be up to 5 min off target; the candle fallback is a trade price, not a mid.
 - Outcome markets also have an unpublished "Excluded Persons" list in the Hyperliquid terms. Paper only.

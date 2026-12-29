@@ -72,6 +72,27 @@ DEFAULT_CONFIG = {
     # 2026-12-29: with sell_min_usd = 0 nothing gets stuck. Turn on (with a sell_min_usd > 0) to use it.
     "allow_topup": False,
     "topup_max_exposure_usd": 12.0,
+    # ---- self-grading (hip4/grading.py, added 2026-12-29)
+    "markout_horizons_min": [10, 30, 60],   # markouts at +10/+30/+60 min after the print that filled us (plus at settlement)
+    "markout_tolerance_min": {"10": 5, "30": 10, "60": 15},   # how far a run snapshot / traded candle may be from the target
+    "calib_logloss_eps": 0.001,             # log loss clips p to [eps, 1 - eps]
+    "settle_lookup_max_per_run": 6,         # settlement-price lookups for priced (not held) markets per run
+    "settle_giveup_hours": 48.0,            # after this, a market with no settle price is marked unavailable
+    # ---- auto-tuning: master flag, gated per market type and bounded
+    "learning_enabled": True,
+    "learn_min_fills": 30,                  # graded fills (30-min markout) per market type before the width moves
+    "learn_window_fills": 200,              # most recent graded fills used
+    "learn_width_bad_margin": 0.005,        # avg 30-min markout below -0.5c/share -> widen one step
+    "learn_width_good_margin": 0.01,        # above +1c/share -> tighten one step
+    "learn_width_min": 0.8,
+    "learn_width_max": 2.0,
+    "learn_width_step": 0.1,                # at most one step per UTC day per market type
+    "learn_min_settlements": 20,            # settled markets per type before the vol blend moves
+    "learn_window_settlements": 100,
+    "learn_vol_brier_margin": 0.002,        # realized-only vs implied-only Brier gap needed to move
+    "learn_vol_min": 0.3,
+    "learn_vol_max": 0.7,
+    "learn_vol_step": 0.05,                 # at most one step per UTC day per market type
 }
 
 SKIP_TYPES_PREFIX = ("template:sports", "template:priceTouch", "template:scalarPrice",

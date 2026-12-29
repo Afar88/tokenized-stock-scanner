@@ -32,6 +32,7 @@ from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mm_core as mc  # noqa: E402
+import grading as gr  # noqa: E402
 
 API = "https://api.hyperliquid.xyz/info"
 YEAR = 365 * 86400
@@ -121,11 +122,15 @@ class Ledger:
     def __init__(self, path):
         self.db = sqlite3.connect(path)
         self.db.executescript(SCHEMA)
+        gr.ensure_schema(self.db)
         self.migrate()
 
-    # columns added after the first ledgers were written (2026-12-29); old ledgers get them on open
+    # columns added after the first ledgers were written (2026-12-29); old ledgers get them on open.
+    # v3 (self-grading): marks record the learned width multiplier / vol weight; new grading tables (grading.SCHEMA).
     MIGRATIONS = {"runs": [("markets", "TEXT"), ("quotes_kept", "INT")],
-                  "orders": [("kept_runs", "INT DEFAULT 0"), ("last_run_id", "INT")]}
+                  "orders": [("kept_runs", "INT DEFAULT 0"), ("last_run_id", "INT")],
+                  "marks": [("width_mult", "REAL"), ("vol_w", "REAL"), ("market_type", "TEXT")]}
+    SCHEMA_VERSION = 3
 
     def migrate(self):
         for table, cols in self.MIGRATIONS.items():
@@ -133,8 +138,8 @@ class Ledger:
             for name, typ in cols:
                 if name not in have:
                     self.db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {typ}")
-        if self.get("schema_version", 1) < 2:
-            self.put("schema_version", 2)
+        if self.get("schema_version", 1) < self.SCHEMA_VERSION:
+            self.put("schema_version", self.SCHEMA_VERSION)
         self.db.commit()
 
     def get(self, k, default=None):
@@ -400,7 +405,9 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
             if peers:
                 q = peers[0]; ps = cands[q][0]
                 s_imp = mc.implied_vol((book[q]["bid"] + book[q]["ask"]) / 2, S, ps["strike"], (ps["expiry"] - now) / YEAR)
-            sig = mc.blend_sigma(s_real, s_imp, spec["stock"], cfg)
+            mtype = gr.market_type(spec)
+            lp = gr.learned(L.get("learning"), cfg, mtype)        # width x1.0 / configured vol weight until a gate is met
+            sig = mc.blend_sigma(s_real, s_imp, spec["stock"], dict(cfg, vol_realized_weight=lp["vol_w"]))
             if not sig:
                 skip(oid, "no volatility estimate"); continue
             fv = mc.fair_value(S, spec["strike"], sig, T, cfg)
@@ -408,14 +415,17 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
             two_sided = b.get("bid") is not None and b.get("ask") is not None
             mid = (b["bid"] + b["ask"]) / 2 if two_sided else None
             spread = b["ask"] - b["bid"] if not bad else None   # a placeholder spread would blow up the width
-            w = mc.half_width(spread, fv["band"], cfg)
+            w = max(cfg["min_half_width"], mc.half_width(spread, fv["band"], cfg) * lp["width_mult"])
             if bad:
                 skip_reasons[f"held market: {bad} (reduce only)"] = skip_reasons.get(f"held market: {bad} (reduce only)", 0) + 1
                 note.append(f"#{oid} {bad}: no opening quotes or top-ups, reduce only; we leave it once flat")
                 ev("bad_book", outcome=oid, reason=bad, book=[b.get("bid"), b.get("ask")])
             fm = mc.fee_mult(o, cfg) if o.get("name") else (L.spec(oid)[1] or 1.0)
-            L.db.execute("INSERT INTO marks VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                         (run_id, now, oid, S, s_real, s_imp, sig, fv["fair"], fv["lo"], fv["hi"], b.get("bid"), b.get("ask"), mid, w, fm))
+            L.db.execute("INSERT INTO marks(run_id, ts, outcome, S, sigma_realized, sigma_implied, sigma, fair, lo, hi, book_bid, book_ask,"
+                         " mid, width, fee_mult, width_mult, vol_w, market_type) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                         (run_id, now, oid, S, s_real, s_imp, sig, fv["fair"], fv["lo"], fv["hi"], b.get("bid"), b.get("ask"), mid, w, fm,
+                          lp["width_mult"], lp["vol_w"], mtype))
+            L.remember_market(spec, fm, o.get("description", ""), now)   # so a priced-but-skipped market can be calibrated
             if not is_held and abs(fv["fair"] - mid) > cfg["max_model_gap"]:
                 skip(oid, f"model {fv['fair']*100:.1f}c vs mid {mid*100:.1f}c (gap > {cfg['max_model_gap']*100:.0f}c)",
                      f"model vs mid gap > {cfg['max_model_gap']*100:.0f}c")
@@ -433,7 +443,7 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
             worked[oid] = dict(oid=oid, spec=spec, state="reduce only (bad book)" if bad else ("reduce" if p["qty"] else "quote"),
                                pos=p, want=want, keep=keep, place=place, notes=notes,
                                fair=dict(fair=fv["fair"], lo=fv["lo"], hi=fv["hi"], S=S, sigma=sig, s_real=s_real, s_imp=s_imp,
-                                         w=w, bid=b.get("bid"), ask=b.get("ask"), fm=fm))
+                                         w=w, bid=b.get("bid"), ask=b.get("ask"), fm=fm, wm=lp["width_mult"], vw=lp["vol_w"]))
         if not worked:
             if stale:
                 status = "STALE"
@@ -499,6 +509,14 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
                     WHERE run_id=?""",
                  (status, chosen, mname, fair_info.get("fair"), qb, qa, fair_info.get("bid"), fair_info.get("ask"), quotes_posted,
                   nfills, p_all, cash, inv_value, equity, realized_tot, unreal, fees_tot, "; ".join(note)[:500], mk_json, len(kept), run_id))
+    # ---- 6a. self-grading + gated tuning (never breaks the run: errors go to the event log)
+    grade_sum = {}
+    try:
+        grade_sum = gr.grade(L, feed, cfg, now, run_id, ev, outs=outs, settle_fn=settle_yes)
+        if grade_sum.get("new_fills") or grade_sum.get("graded") or grade_sum.get("calibrated"):
+            ev("self_grading", **{k: v for k, v in grade_sum.items() if k != "changes"})
+    except Exception:
+        ev("grading_error", error=traceback.format_exc()[-1200:])
     top_skips = dict(sorted(skip_reasons.items(), key=lambda kv: -kv[1])[:8])
     for k, v in skip_reasons.items():   # always show the book-guard counts, even when outside the top 8
         if "book" in k or "spread" in k:
@@ -568,11 +586,13 @@ def write_reports(L, data_dir, cfg, now, r):
             desc = (r["outs"].get(oid) or {}).get("description", "")
             if f:
                 lines.append(f"- **#{oid} model:** perp {f['S']:g}, sigma {f['sigma']*100:.1f}% (realized {fmt_pct(f['s_real'])}, "
-                             f"book-implied {fmt_pct(f['s_imp'])}), half-width {fmt_c(f['w'])}, fee x{f['fm']:g}"
+                             f"book-implied {fmt_pct(f['s_imp'])}, realized weight {f.get('vw', cfg['vol_realized_weight']):.2f}), "
+                             f"half-width {fmt_c(f['w'])} (width x{f.get('wm', 1.0):.2f}), fee x{f['fm']:g}"
                              + (f"; `{desc}`" if desc else ""))
     if r["skips"]:
         lines += ["", "## Why markets were skipped (this run)", "", "| Reason | Markets |", "| :--- | ---: |"]
         lines += [f"| {k} | {v} |" for k, v in r["skips"].items()]
+    lines += gr.section(L.db, cfg, L.get("learning"))
     lines += ["", f"Today's runs: [{ts:%Y-%m-%d}.md]({ts:%Y-%m-%d}.md)."]
     with open(os.path.join(data_dir, "reports", "latest.md"), "w") as fh:
         fh.write("\n".join(lines) + "\n")
@@ -609,6 +629,7 @@ def write_day(L, data_dir, cfg, day):
           f"- **What we'd have earned:** live with ${cap:,.0f}, today's result would be {usd(eq1 - eq0)} "
           f"({(eq1 - eq0) / cap * 100:+.2f}% of capital; since start {usd(total)}), before the $1 withdrawal fee and deposit gas, "
           "and assuming the same fills (real fills would face queue competition and faster adverse selection).", ""]
+    L_ += gr.section(db, cfg, L.get("learning"), day=day)[1:] + [""]
     if fills or sets:
         L_ += ["## Trades", ""]
         for x in fills:
