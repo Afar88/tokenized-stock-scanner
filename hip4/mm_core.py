@@ -10,6 +10,7 @@ book) is the same as buying NO at 1 - p when we hold no YES.
 """
 from __future__ import annotations
 
+import hashlib
 import math
 from datetime import datetime, timedelta, timezone
 
@@ -146,6 +147,20 @@ DEFAULT_CONFIG = {
     # the 3c step is measured from an anchor price refreshed at most this often (0 = every run, the batch behaviour).
     # The daemon reprices every few seconds, so it sets 600: at most 3c more aggressive per 10 minutes.
     "exit_step_interval_sec": 0,
+    # ---- inventory skew (added 2026-12-29): while holding, shift BOTH quotes toward offloading the position.
+    # skew = k x (position cost / max_exposure_usd) x half-width, capped at one half-width; holding YES moves the
+    # quote centre down (cheaper ask), holding NO moves it up. Applied before the exit guard, which keeps the final say.
+    "inventory_skew_enabled": True,
+    "inventory_skew_k": 0.5,
+    # ---- trend-tilt A/B test (added 2026-12-29). Markets are split into group A (control) and B (tilt) by a hash
+    # of the outcome id. Group B: S is moved by trend_beta x the underlying perp's return over the last
+    # trend_window_min minutes (half the recent move continues at beta 0.5), and the change in fair is capped at
+    # trend_tilt_cap. Group A: no tilt. Tuning gates ignore the group.
+    "trend_tilt_enabled": True,
+    "trend_window_min": 30,
+    "trend_beta": 0.5,
+    "trend_tilt_cap": 0.03,                 # 3c of fair
+    "trend_ab_salt": "hip4-trend-ab-v1",    # changing it reshuffles the groups
     # ---- Outfox ("fox") binaryPrice markets (added 2026-12-29). They settle on a 60 s average of Outfox's 1 s
     # size-weighted VWAP of the Hyperliquid perp's trades. Fair value uses the HL perp mid as the reference price
     # (proxy: outfox.trade is geo-blocked from the sandbox and GitHub runners) and an averaging-adjusted variance.
@@ -719,6 +734,53 @@ def guard_exit_price(side: str, want: float, prev: float | None, volatile: bool,
     px = _floor_tick(px, t) if side == "bid" else _ceil_tick(px, t)
     px = round(min(max(px, t), 1 - t), 6)
     return px, reason
+
+
+# ---------------------------------------------------------------- inventory skew
+def inventory_skew(pos: dict | None, w: float, cfg: dict = DEFAULT_CONFIG) -> float:
+    """Signed shift of the quote centre (YES-price units) that leans both quotes toward offloading the position.
+
+    magnitude = inventory_skew_k x (cost basis / max_exposure_usd) x w, capped at w (one half-width).
+    Holding YES -> negative (lower bid and ask: our closing ask gets cheaper); holding NO -> positive. Flat or off -> 0."""
+    if not cfg.get("inventory_skew_enabled", True) or not pos or not pos.get("qty") or w <= 0:
+        return 0.0
+    cap = cfg.get("max_exposure_usd") or 0.0
+    if cap <= 0:
+        return 0.0
+    mag = min(w, float(cfg.get("inventory_skew_k", 0.5)) * exposure(pos) / cap * w)
+    return -mag if pos["side"] == "YES" else mag
+
+
+# ---------------------------------------------------------------- trend-tilt A/B test
+def ab_group(outcome: int, cfg: dict = DEFAULT_CONFIG) -> str:
+    """'A' (control) or 'B' (trend tilt), fixed per outcome id: parity of a SHA-256 of salt:outcome."""
+    h = hashlib.sha256(f"{cfg.get('trend_ab_salt', 'hip4-trend-ab-v1')}:{int(outcome)}".encode()).digest()
+    return "B" if h[-1] & 1 else "A"
+
+
+def trend_return(candles: list[dict], S: float | None, now: float, window_min: float) -> float | None:
+    """Return of the perp over the last window_min minutes: S (current mid) vs the open of the 1m candle that
+    contains now - window_min (allowed up to 2 min older when that minute has no candle). None when missing."""
+    if not S or S <= 0:
+        return None
+    target = (now - window_min * 60) * 1000
+    cs = [c for c in candles or [] if int(c["t"]) <= target and target - int(c["t"]) <= 180000]
+    if not cs:
+        return None
+    base = float(max(cs, key=lambda c: int(c["t"]))["o"])
+    if base <= 0:
+        return None
+    return S / base - 1.0
+
+
+def trend_tilt(S: float, K: float, sig: float, T_years: float, ret: float | None, fair: float,
+               cfg: dict = DEFAULT_CONFIG) -> float:
+    """Change in fair (YES units) from moving S by trend_beta x ret, capped at +-trend_tilt_cap."""
+    if ret is None or not S or not sig:
+        return 0.0
+    tilted = p_above(S * (1.0 + float(cfg.get("trend_beta", 0.5)) * ret), K, sig, T_years)
+    cap = float(cfg.get("trend_tilt_cap", 0.03))
+    return max(-cap, min(cap, tilted - fair))
 
 
 # ---------------------------------------------------------------- resting quotes across runs

@@ -864,7 +864,7 @@ class LedgerMigration(unittest.TestCase):
         self.assertEqual(db.execute("SELECT status FROM orders WHERE id=51").fetchone()[0], "cancelled")   # old top-up retired
         self.assertEqual(db.execute("SELECT side, qty FROM positions WHERE outcome=91871").fetchone(), ("NO", 8))
         self.assertEqual(db.execute("SELECT COUNT(*) FROM runs").fetchone()[0], 2)                         # history kept
-        self.assertEqual(db.execute("SELECT value FROM state WHERE key='schema_version'").fetchone()[0], "4")
+        self.assertEqual(db.execute("SELECT value FROM state WHERE key='schema_version'").fetchone()[0], "5")
         self.assertLessEqual(self.reserved_all(r), 30 - 8 * 0.54237 + 1e-9)
         # and it settles at expiry like before
         exp = mc.market_spec(o)["expiry"]
