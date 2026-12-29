@@ -141,8 +141,13 @@ class Ledger:
     MIGRATIONS = {"runs": [("markets", "TEXT"), ("quotes_kept", "INT")],
                   "orders": [("kept_runs", "INT DEFAULT 0"), ("last_run_id", "INT")],
                   "marks": [("width_mult", "REAL"), ("vol_w", "REAL"), ("market_type", "TEXT"),
-                            ("ref_source", "TEXT"), ("ref_gap", "REAL"), ("T_eff", "REAL")]}
-    SCHEMA_VERSION = 4
+                            ("ref_source", "TEXT"), ("ref_gap", "REAL"), ("T_eff", "REAL"),
+                            # v5 (inventory skew + trend-tilt A/B): fair_raw = model fair before the tilt; fair = after
+                            ("fair_raw", "REAL"), ("trend_ret", "REAL"), ("tilt", "REAL"), ("ab_group", "TEXT"),
+                            ("skew", "REAL")],
+                  "fills": [("ab_group", "TEXT")],
+                  "run_markets": [("skew", "REAL"), ("ab_group", "TEXT"), ("tilt", "REAL")]}
+    SCHEMA_VERSION = 5
 
     def migrate(self):
         for table, cols in self.MIGRATIONS.items():
@@ -327,13 +332,14 @@ def run(data_dir, cfg, feed=None, now=None, log=print, light=False, only=None, g
             p = positions.setdefault(oid, mc.empty_position(oid))
             res = mc.apply_fill(p, f["side"], f["px"], f["qty"], fm, cfg)
             cash += res["cash"]; realized_tot += res["realized"]; fees_tot += res["fee"]
-            L.db.execute("INSERT INTO fills(run_id, ts, outcome, order_id, side, px, qty, trade_tid, trade_px, trade_time, fee, realized, reduced, opened)"
-                         " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            grp = mc.ab_group(oid, cfg)                       # trend-tilt A/B group, fixed per outcome
+            L.db.execute("INSERT INTO fills(run_id, ts, outcome, order_id, side, px, qty, trade_tid, trade_px, trade_time, fee, realized, reduced, opened, ab_group)"
+                         " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                          (run_id, now, oid, f["order_id"], f["side"], f["px"], f["qty"], str(f["trade_tid"]), f["trade_px"],
-                          f["trade_time"], res["fee"], res["realized"], res["reduced"], res["opened"]))
+                          f["trade_time"], res["fee"], res["realized"], res["reduced"], res["opened"], grp))
             L.save_pos(p)
             nfills += 1
-            run_fills.append(dict(outcome=oid, **f, fee=res["fee"], realized=res["realized"]))
+            run_fills.append(dict(outcome=oid, **f, fee=res["fee"], realized=res["realized"], ab_group=grp))
             ev("fill", outcome=oid, side=f["side"], px=f["px"], qty=f["qty"], trade_px=f["trade_px"], fee=round(res["fee"], 6),
                realized=round(res["realized"], 6), position=pos_str(p))
         for o in oo:
@@ -533,28 +539,44 @@ def run(data_dir, cfg, feed=None, now=None, log=print, light=False, only=None, g
             if not sig:
                 skip(oid, "no volatility estimate"); continue
             fv = mc.fair_value(S, spec["strike"], sig, T, cfg)
+            # trend-tilt A/B test: group B leans fair toward the perp's recent move (capped); group A is the control
+            grp = mc.ab_group(oid, cfg)
+            fair_raw, t_ret, tilt = fv["fair"], None, 0.0
+            if cfg.get("trend_tilt_enabled", True):
+                win = float(cfg.get("trend_window_min", 30))
+                tk = ("trend", spec["underlying"])
+                if tk not in rule_cache:
+                    rule_cache[tk] = mc.trend_return(feed.candles(spec["underlying"], "1m", now_ms - int((win + 4) * 60000), now_ms),
+                                                     S, now, win)
+                t_ret = rule_cache[tk]
+                if grp == "B":
+                    tilt = mc.trend_tilt(S, spec["strike"], sig, T, t_ret, fair_raw, cfg)
+            if tilt:
+                fv = dict(fv, fair=fair_raw + tilt, lo=min(max(fv["lo"] + tilt, 0.0), 1.0), hi=min(max(fv["hi"] + tilt, 0.0), 1.0))
             bad = mc.book_problem(b, cfg)   # only a held market gets here with a bad book (eligibility skips the rest)
             two_sided = b.get("bid") is not None and b.get("ask") is not None
             mid = (b["bid"] + b["ask"]) / 2 if two_sided else None
             spread = b["ask"] - b["bid"] if not bad else None   # a placeholder spread would blow up the width
             w = max(cfg["min_half_width"], mc.half_width(spread, fv["band"], cfg) * lp["width_mult"]) + extra_w
+            skew = mc.inventory_skew(p, w, cfg)     # lean both quotes toward offloading a held position (0 when flat)
             if bad:
                 skip_reasons[f"held market: {bad} (reduce only)"] = skip_reasons.get(f"held market: {bad} (reduce only)", 0) + 1
                 note.append(f"#{oid} {bad}: no opening quotes or top-ups, reduce only; we leave it once flat")
                 ev("bad_book", outcome=oid, reason=bad, book=[b.get("bid"), b.get("ask")])
             fm = mc.fee_mult(o, cfg) if o.get("name") else (L.spec(oid)[1] or 1.0)
             L.db.execute("INSERT INTO marks(run_id, ts, outcome, S, sigma_realized, sigma_implied, sigma, fair, lo, hi, book_bid, book_ask,"
-                         " mid, width, fee_mult, width_mult, vol_w, market_type, ref_source, ref_gap, T_eff)"
-                         " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                         " mid, width, fee_mult, width_mult, vol_w, market_type, ref_source, ref_gap, T_eff, fair_raw, trend_ret, tilt,"
+                         " ab_group, skew) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                          (run_id, now, oid, S, s_real, s_imp, sig, fv["fair"], fv["lo"], fv["hi"], b.get("bid"), b.get("ask"), mid, w, fm,
-                          lp["width_mult"], lp["vol_w"], mtype, (ref or {}).get("source", "HL perp mid"), (ref or {}).get("gap"), T))
+                          lp["width_mult"], lp["vol_w"], mtype, (ref or {}).get("source", "HL perp mid"), (ref or {}).get("gap"), T,
+                          fair_raw, t_ret, tilt, grp, skew))
             L.remember_market(spec, fm, o.get("description", ""), now)   # so a priced-but-skipped market can be calibrated
             if not is_held and abs(fv["fair"] - mid) > cfg["max_model_gap"]:
                 skip(oid, f"model {fv['fair']*100:.1f}c vs mid {mid*100:.1f}c (gap > {cfg['max_model_gap']*100:.0f}c)",
                      f"model vs mid gap > {cfg['max_model_gap']*100:.0f}c")
                 continue
             budget = max(0.0, min(cash - reserved, cfg.get("max_total_exposure_usd", cfg["capital_usd"]) - total_exp - reserved))
-            want, notes = mc.desired_orders(spec, p, fv["fair"], w, b, budget, cfg, book_ok=bad is None)
+            want, notes = mc.desired_orders(spec, p, fv["fair"] + skew, w, b, budget, cfg, book_ok=bad is None)
             if want and oid not in headline_blocks:
                 check_headlines(oid, spec)
             if oid in headline_blocks and not is_held:
@@ -576,7 +598,8 @@ def run(data_dir, cfg, feed=None, now=None, log=print, light=False, only=None, g
                                pos=p, want=want, keep=keep, place=place, notes=notes, guard=guard,
                                fair=dict(fair=fv["fair"], lo=fv["lo"], hi=fv["hi"], S=S, sigma=sig, s_real=s_real, s_imp=s_imp,
                                          w=w, bid=b.get("bid"), ask=b.get("ask"), fm=fm, wm=lp["width_mult"], vw=lp["vol_w"],
-                                         ref=ref, comp=comp_info.get(oid), mtype=mtype))
+                                         ref=ref, comp=comp_info.get(oid), mtype=mtype, skew=skew, group=grp, tilt=tilt,
+                                         trend_ret=t_ret, fair_raw=fair_raw))
         # A later feed can flag an earlier market in a multi-asset story.
         for oid, m in list(worked.items()):
             if not m["want"] or oid in headline_blocks:
@@ -650,10 +673,11 @@ def run(data_dir, cfg, feed=None, now=None, log=print, light=False, only=None, g
     for oid, m in worked.items():
         p = positions.get(oid, mc.empty_position(oid))
         f_ = m["fair"] or {}
-        L.db.execute("INSERT INTO run_markets VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        L.db.execute("INSERT INTO run_markets(run_id, ts, outcome, name, state, fair, book_bid, book_ask, quotes, position, exposure,"
+                     " reserved, note, skew, ab_group, tilt) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                      (run_id, now, oid, market_name(m["spec"]), m["state"], f_.get("fair"), f_.get("bid"), f_.get("ask"),
                       quotes_str(m["quotes"]), pos_str(p), mc.exposure(p), sum(mc.buy_notional(q, p, q["qty"]) for q in m["quotes"]),
-                      "; ".join(m["notes"])[:300]))
+                      "; ".join(m["notes"])[:300], f_.get("skew"), mc.ab_group(oid, cfg), f_.get("tilt")))
 
     # ---- 6. save run + reports
     L.put("cash", cash); L.put("realized", realized_tot); L.put("fees", fees_tot)
@@ -939,8 +963,8 @@ def write_reports(L, data_dir, cfg, now, r):
         lines.append("- **Notes:** " + "; ".join(r["note"]))
     if r["worked"]:
         lines += ["", "## Markets", "",
-                  "| Market | State | Fair (band) | Book | Quotes | Position | Cost basis | Buying reserved |",
-                  "| :--- | :--- | ---: | :--- | :--- | :--- | ---: | ---: |"]
+                  "| Market | State | Fair (band) | Book | Quotes | Position | Cost basis | Buying reserved | Inventory skew | Trend A/B |",
+                  "| :--- | :--- | ---: | :--- | :--- | :--- | ---: | ---: | ---: | :--- |"]
         for oid, m in r["worked"].items():
             f = m["fair"] or {}
             p = r["positions"].get(oid, mc.empty_position(oid))
@@ -948,7 +972,7 @@ def write_reports(L, data_dir, cfg, now, r):
             fair = f"{fmt_c(f.get('fair'))} ({fmt_c(f.get('lo'))}-{fmt_c(f.get('hi'))})" if f else "n/a"
             book = f"{fmt_c(f.get('bid'))} / {fmt_c(f.get('ask'))}" if f else "n/a"
             lines.append(f"| #{oid} {market_name(m['spec'])} | {m['state']} | {fair} | {book} | {quotes_str(m.get('quotes', []))} | "
-                         f"{pos_str(p)} | ${mc.exposure(p):,.2f} | ${res:,.2f} |")
+                         f"{pos_str(p)} | ${mc.exposure(p):,.2f} | ${res:,.2f} | {skew_str(f, p)} | {trend_str(f, oid, cfg)} |")
         lines.append("")
         for oid, m in r["worked"].items():
             f = m["fair"]
@@ -985,6 +1009,28 @@ def write_reports(L, data_dir, cfg, now, r):
     with open(os.path.join(data_dir, "reports", "latest.md"), "w") as fh:
         fh.write("\n".join(lines) + "\n")
     write_day(L, data_dir, cfg, ts.strftime("%Y-%m-%d"))
+
+
+def skew_str(f, p):
+    """Inventory-skew cell: the shift applied to the quote centre (negative = quotes lowered to sell YES)."""
+    sk = (f or {}).get("skew")
+    if sk is None:
+        return "n/a"
+    if not sk:
+        return "0"
+    return f"{sk*100:+.2f}c (holding {p['side']})" if p and p.get("qty") else f"{sk*100:+.2f}c"
+
+
+def trend_str(f, oid, cfg):
+    """Trend A/B cell: the market's group, the perp's recent return and the fair tilt applied (group B only)."""
+    g = (f or {}).get("group") or mc.ab_group(oid, cfg)
+    if not cfg.get("trend_tilt_enabled", True):
+        return f"{g} (tilt off)"
+    r = (f or {}).get("trend_ret")
+    rs = "n/a" if r is None else f"{r*100:+.2f}%"
+    if g == "A":
+        return f"A control (perp {rs})"
+    return f"B tilt {((f or {}).get('tilt') or 0)*100:+.2f}c (perp {rs})"
 
 
 def fmt_pct(x):

@@ -146,6 +146,38 @@ Replay of runs 96-100 with the logged fair values and books (`tests/test_exit_gu
 of 51.3c**, so the 41-42c prints would not have filled it. With the US-open window off, the step limit alone gives
 35.8c and 38.8c at runs 99-100.
 
+## Inventory skew (added 2026-12-29)
+
+While a market is held, both quotes lean toward offloading the position (`inventory_skew_enabled`, default on):
+
+- `skew = inventory_skew_k (0.5) x (position cost / max_exposure_usd) x half-width`, capped at one half-width.
+  Holding YES moves the quote centre **down** (lower bid and lower ask, so the closing ask is cheaper); holding NO
+  moves it **up**. Flat markets get no skew. Example: $2.50 cost of the $5 cap at a 2c half-width -> 0.5c.
+- The skew is applied before the exit guard, so the guard keeps the final say: no more aggressive closing quote in
+  the US-open, shock, macro or headline windows, and at most 3c more aggressive per `exit_step_interval_sec`. The
+  usual book rules still hold (never cross, at most 0.1c inside the best price), so a closing quote already resting
+  at the touch does not move further. There is no fee-adjusted price floor on closing quotes in this bot, so there
+  is none for the skew to respect (closing below cost is allowed, as before).
+- Logged in `marks.skew`, `run_markets.skew` and the "Inventory skew" column of the market table in
+  `reports/latest.md` (e.g. `-0.80c (holding YES)`).
+
+## Trend-tilt A/B test (added 2026-12-29)
+
+Markets are split into **group A (control)** and **group B (tilt)** by the parity of SHA-256(`trend_ab_salt`:outcome
+id), so a market keeps its group across runs and restarts (`mm_core.ab_group`; changing the salt reshuffles).
+
+- Group B: the momentum signal is the underlying perp's return over the last `trend_window_min` (30) minutes
+  (current mid vs the open of the 1m candle at now - 30 min). S is moved by `trend_beta` (0.5) x that return
+  (half the recent move continues) and fair is re-priced; the change in fair is capped at `trend_tilt_cap` (3c).
+  The band moves with it; the half-width is unchanged. Group A gets no tilt. No candle -> no tilt.
+- `trend_tilt_enabled: false` turns the tilt off (groups are still recorded).
+- Recorded per mark (`marks.fair_raw` = model fair before the tilt, `fair` = after, `trend_ret`, `tilt`,
+  `ab_group`), per fill (`fills.ab_group`), per calibration row (`calibration.ab_group`, from the scored snapshot)
+  and per worked market (`run_markets.ab_group`, `tilt`; "Trend A/B" column in `reports/latest.md`).
+- The self-grading section adds an **A vs B** table: fills (shares), share-weighted +30m markout, settled markets,
+  model and book Brier. Fills and markets from before the test have no group and are left out.
+- Width and vol-blend tuning gates stay per market type and ignore the group.
+
 ## Headline tripwire
 
 Set `GEMINI_API_KEY` as a GitHub Actions repository secret (or in the environment for a local run).
@@ -271,12 +303,12 @@ opened). Sports, touch, range/scalar and external-feed markets stay excluded by 
 
 - `hip4_paper.sqlite`: `runs`, `run_markets` (one row per market worked per run), `orders` (`kept_runs` counts the
   runs an order was kept), `fills`, `positions`, `settlements`, `marks`, `skips`, `markets`, `headline_seen`, `state`. Older ledgers
-  are migrated in place on open (new columns and tables added, nothing reset; `state.schema_version` = 4). Grading
+  are migrated in place on open (new columns and tables added, nothing reset; `state.schema_version` = 5; v5 adds `fills.ab_group`, `calibration.ab_group`, `marks.fair_raw/trend_ret/tilt/ab_group/skew` and `run_markets.skew/ab_group/tilt`). Grading
   tables: `fill_grades`, `markouts`, `market_outcomes`, `calibration`, `tuning_changes`; `state.learning` holds the
   learned parameters.
 - `events.jsonl`: one line per quote, fill, settlement, cancel, pause, run summary and error
 - `reports/latest.md`: the last run: a per-market table (state, fair, book, quotes new/kept, position, cost basis,
-  buying cash reserved), the model per market, inventory, equity, PnL, why markets were skipped
+  buying cash reserved, inventory skew, trend A/B group and tilt), the model per market, inventory, equity, PnL, why markets were skipped
 - `reports/YYYY-MM-DD.md`: day summary (runs, quotes, fills, fees, PnL, equity, "what we'd have earned"),
   trades, and one row per run (a run with several markets lists them in the Market / Fair / Quote / Book cells in
   the same order, joined by " / "; `runs.market` is the first market, `runs.market_name` lists all of them)

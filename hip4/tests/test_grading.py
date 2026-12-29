@@ -344,7 +344,7 @@ class MigrationV2(unittest.TestCase):
         db.commit(); db.close()
 
         L = pm.Ledger(os.path.join(self.d, "hip4_paper.sqlite"))                 # migration on open
-        self.assertEqual(L.get("schema_version"), 4)
+        self.assertEqual(L.get("schema_version"), 5)
         cols = {x[1] for x in L.db.execute("PRAGMA table_info(marks)")}
         self.assertTrue({"width_mult", "vol_w", "market_type"} <= cols)
         tables = {x[0] for x in L.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}

@@ -44,7 +44,7 @@ CREATE TABLE IF NOT EXISTS market_outcomes(outcome INTEGER PRIMARY KEY, market_t
   yes_settle REAL, settle_px REAL, source TEXT, resolved_ts REAL);
 CREATE TABLE IF NOT EXISTS calibration(outcome INTEGER PRIMARY KEY, market_type TEXT, expiry REAL, mark_ts REAL,
   hours_before REAL, fair REAL, book_mid REAL, fair_realized REAL, fair_implied REAL, yes_settle REAL,
-  brier_model REAL, brier_book REAL, ll_model REAL, ll_book REAL, recorded_ts REAL);
+  brier_model REAL, brier_book REAL, ll_model REAL, ll_book REAL, recorded_ts REAL, ab_group TEXT);
 CREATE TABLE IF NOT EXISTS tuning_changes(id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INT, ts REAL, day TEXT,
   market_type TEXT, param TEXT, old REAL, new REAL, n INT, metric REAL, reason TEXT);
 """
@@ -182,6 +182,13 @@ def learned(state: dict | None, cfg: dict, mtype: str) -> dict:
 # ---------------------------------------------------------------- the grading pass
 def ensure_schema(db):
     db.executescript(SCHEMA)
+    # v5: calibration rows record the trend-tilt A/B group of the snapshot they were scored from (migrated in place)
+    if "ab_group" not in _cols(db, "calibration"):
+        db.execute("ALTER TABLE calibration ADD COLUMN ab_group TEXT")
+
+
+def _cols(db, table):
+    return {r[1] for r in db.execute(f"PRAGMA table_info({table})")}
 
 
 def _spec(db, oid):
@@ -310,18 +317,21 @@ def grade(L, feed, cfg, now, run_id, ev, outs=None, settle_fn=None):
         sp = _spec(db, oid)
         if not sp:
             continue
-        m = db.execute("SELECT ts, S, sigma_realized, sigma_implied, fair, mid FROM marks WHERE outcome=? AND ts<? AND fair IS NOT NULL "
-                       "ORDER BY (mid IS NOT NULL) DESC, ts DESC LIMIT 1", (oid, sp["expiry"])).fetchone()
+        gcol = "ab_group" if "ab_group" in _cols(db, "marks") else "NULL"   # NULL: priced before the A/B test
+        m = db.execute(f"SELECT ts, S, sigma_realized, sigma_implied, fair, mid, {gcol} FROM marks WHERE outcome=? AND ts<? "
+                       "AND fair IS NOT NULL ORDER BY (mid IS NOT NULL) DESC, ts DESC LIMIT 1", (oid, sp["expiry"])).fetchone()
         if not m:
             continue
-        ts, S, sr, si, fair, mid = m
+        ts, S, sr, si, fair, mid, grp = m
         T = mc.effective_T(sp, ts)
         fr = mc.p_above(S, sp["strike"], sr, T) if (S and sr) else None
         fi = mc.p_above(S, sp["strike"], si, T) if (S and si) else None
-        db.execute("INSERT INTO calibration VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        db.execute("INSERT INTO calibration(outcome, market_type, expiry, mark_ts, hours_before, fair, book_mid, fair_realized, "
+                   "fair_implied, yes_settle, brier_model, brier_book, ll_model, ll_book, recorded_ts, ab_group) "
+                   "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                    (oid, market_type(sp), sp["expiry"], ts, (sp["expiry"] - ts) / 3600, fair, mid, fr, fi, y,
                     brier(fair, y), brier(mid, y) if mid is not None else None,
-                    log_loss(fair, y, eps), log_loss(mid, y, eps) if mid is not None else None, now))
+                    log_loss(fair, y, eps), log_loss(mid, y, eps) if mid is not None else None, now, grp))
         out["calibrated"] += 1
 
     # ---- 5. tuning (gated, bounded, one step per parameter per type per UTC day)
@@ -428,6 +438,7 @@ def section(db, cfg, state=None, day=None) -> list[str]:
         lines.append(f"| **all** | {tot[0]} | {f(tot[1])} | {f(tot[2])} | {f(tot[3])} | {f(tot[4])} | |")
     else:
         lines.append(f"- **Calibration:** no settled market scored yet ({pend} priced markets waiting for expiry/settlement).")
+    lines += ab_section(db, cfg)
     # learning status
     st = state or {}
     on = cfg.get("learning_enabled", True)
@@ -454,4 +465,27 @@ def section(db, cfg, state=None, day=None) -> list[str]:
                          f"{o:g} -> {n:g}: {why}")
     else:
         lines += ["", "Tuning changes: none" + (f" on {day}." if day else " yet.")]
+    return lines
+
+
+def ab_section(db, cfg) -> list[str]:
+    """Trend-tilt A/B comparison: group A (control) vs group B (fair tilted by the perp's recent move).
+    Fills and +30m markouts come from fills.ab_group, Brier from calibration.ab_group. Rows recorded before the
+    test (no group) are left out. Tuning ignores the group; this table is for reading only."""
+    if "ab_group" not in _cols(db, "fills"):
+        return []
+    on = cfg.get("trend_tilt_enabled", True)
+    lines = ["", f"- **Trend-tilt A/B test:** {'on' if on else 'OFF (trend_tilt_enabled = false)'}. Group B moves S by "
+                 f"{cfg.get('trend_beta', 0.5):g} x the perp's last {cfg.get('trend_window_min', 30):g}-min return "
+                 f"(fair change capped at {cfg.get('trend_tilt_cap', 0.03)*100:g}c); group A gets no tilt. Groups are fixed "
+                 "per market by a hash of the outcome id; fills and markets from before the test are not counted.", "",
+             "| Group | Fills (shares) | Avg +30m markout | Settled markets | Model Brier | Book Brier |",
+             "| :--- | ---: | ---: | ---: | ---: | ---: |"]
+    f = lambda x: "n/a" if x is None else f"{x:.4f}"
+    for g, lab in (("A", "A control"), ("B", "B trend tilt")):
+        nf, sh = db.execute("SELECT COUNT(*), COALESCE(SUM(qty),0) FROM fills WHERE ab_group=?", (g,)).fetchone()
+        mo, nm = db.execute("SELECT SUM(m.markout*g.qty)/SUM(g.qty), COUNT(*) FROM markouts m JOIN fill_grades g ON g.fill_id=m.fill_id "
+                            "JOIN fills x ON x.id=m.fill_id WHERE x.ab_group=? AND m.horizon='30m' AND m.status='ok'", (g,)).fetchone()
+        nc, bm, bb = db.execute("SELECT COUNT(*), AVG(brier_model), AVG(brier_book) FROM calibration WHERE ab_group=?", (g,)).fetchone()
+        lines.append(f"| {lab} | {nf} ({sh}) | {_c(mo)} (n={nm}) | {nc} | {f(bm)} | {f(bb)} |")
     return lines
