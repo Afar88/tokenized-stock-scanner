@@ -112,6 +112,10 @@ class Feed:
     def trades(self, coin):
         return post({"type": "recentTrades", "coin": coin}) or []
 
+    def settled(self, outcome):
+        """settledOutcome: {"spec", "settleFraction", "details"} once a market has settled (pruned later)."""
+        return post({"type": "settledOutcome", "outcome": int(outcome)})
+
     def earnings(self, symbol):
         return mr.fetch_earnings(symbol)
 
@@ -135,8 +139,9 @@ class Ledger:
     # v3 (self-grading): marks record the learned width multiplier / vol weight; new grading tables (grading.SCHEMA).
     MIGRATIONS = {"runs": [("markets", "TEXT"), ("quotes_kept", "INT")],
                   "orders": [("kept_runs", "INT DEFAULT 0"), ("last_run_id", "INT")],
-                  "marks": [("width_mult", "REAL"), ("vol_w", "REAL"), ("market_type", "TEXT")]}
-    SCHEMA_VERSION = 3
+                  "marks": [("width_mult", "REAL"), ("vol_w", "REAL"), ("market_type", "TEXT"),
+                            ("ref_source", "TEXT"), ("ref_gap", "REAL"), ("T_eff", "REAL")]}
+    SCHEMA_VERSION = 4
 
     def migrate(self):
         for table, cols in self.MIGRATIONS.items():
@@ -186,9 +191,55 @@ def pos_str(p):
 
 
 # ---------------------------------------------------------------- settlement price
+PROXY = "proxy"
+
+
+def settle_fox(feed, spec, now):
+    """Outfox VWAP market. 1) the on-chain result (settledOutcome.settleFraction, signed by the deployer) when
+    the info API still has it; 2) otherwise a PROXY for Outfox's 60 s VWAP: the typical price (o+h+l+c)/4 of the
+    HL perp's 1m candle that ends at expiry, compared with the strike. Outfox's own VWAP series is not
+    reachable (outfox.trade answers HTTP 451 to the US-hosted sandbox / GitHub runners)."""
+    fn = getattr(feed, "settled", None)
+    r = fn(spec["outcome"]) if fn else None
+    if r and r.get("settleFraction") is not None:
+        try:
+            return float(r["settleFraction"]), None, "settledOutcome settleFraction (Outfox, on-chain)"
+        except (TypeError, ValueError):
+            pass
+    exp_ms = int(spec["expiry"] * 1000)
+    win_ms = int((spec.get("avg_window_sec") or 60) * 1000)
+    cs = feed.candles(spec["underlying"], "1m", exp_ms - win_ms - 5 * 60000, exp_ms + 5 * 60000)
+    last = [c for c in cs if exp_ms - 60000 <= int(c["t"]) < exp_ms]
+    if not last or now < spec["expiry"] + 5 * 60:
+        return None, None, None
+    c = max(last, key=lambda c: int(c["t"]))
+    px = (float(c["o"]) + float(c["h"]) + float(c["l"]) + float(c["c"])) / 4
+    return ((1.0 if px >= spec["strike"] else 0.0), px,
+            f"{PROXY}: {spec['underlying']} 1m candle typical price ending {datetime.fromtimestamp(exp_ms/1000, timezone.utc):%Y-%m-%d %H:%M} UTC "
+            f"(stands in for Outfox's {spec.get('avg_window_sec') or 60:g}s VWAP)")
+
+
+def fox_reference(feed, spec, mid, now_ms, cfg):
+    """Reference price for a fox market: the HL perp mid (PROXY for Outfox's 1 s VWAP of the same perp's trades)
+    plus the measured gap between that mid and the size-weighted VWAP of the perp's recent public prints in the
+    last averaging window (recentTrades returns only the last ~10 prints, so the gap is a spot check)."""
+    win_ms = int((spec.get("avg_window_sec") or 60) * 1000)
+    tr = [t for t in (feed.trades(spec["underlying"]) or []) if int(t.get("time", 0)) >= now_ms - win_ms]
+    vol = sum(float(t["sz"]) for t in tr)
+    gap = None
+    if vol > 0 and mid:
+        vwap = sum(float(t["px"]) * float(t["sz"]) for t in tr) / vol
+        gap = vwap / mid - 1.0
+    return dict(S=mid, source=f"{PROXY}: HL {spec['underlying']} perp mid (Outfox index = 1s VWAP of these perp trades)",
+                gap=gap, n=len(tr))
+
+
 def settle_yes(feed, spec, now):
     """YES settle value from the HL perp price at expiry: the open of the 1m candle starting at the
-    expiry minute (proxy for the interpolated mark / 90s trade price). None if not available yet."""
+    expiry minute (proxy for the interpolated mark / 90s trade price). None if not available yet.
+    Fox VWAP markets go through settle_fox."""
+    if spec.get("settle") == "fox_vwap":
+        return settle_fox(feed, spec, now)
     exp_ms = int(spec["expiry"] * 1000)
     cs = feed.candles(spec["underlying"], "1m", exp_ms - 5 * 60000, exp_ms + 10 * 60000)
     after = [c for c in cs if int(c["t"]) >= exp_ms]
@@ -227,6 +278,7 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
     positions = L.positions()
     status, note, chosen, quotes_posted, nfills = "OK", [], None, 0, 0
     fair_info, posted = {}, []
+    comp_info = {}
     run_fills, run_settles, skip_reasons = [], [], {}
 
     meta, ctx, mids = feed.meta(), feed.ctx(), feed.mids()
@@ -297,7 +349,7 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
     # ---- 3. candidate books (held markets first) and marks
     cands = {}
     for oid, o in outs.items():
-        spec, why = mc._spec(o)
+        spec, why = mc._spec(o, cfg)
         if spec is None:
             skip_reasons[why] = skip_reasons.get(why, 0) + 1
             continue
@@ -390,6 +442,8 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
     else:
         held = [oid for oid in positions if oid in cands]
         rest = sorted([oid for oid in cands if oid not in positions], key=lambda oid: mc.candidate_rank(cands[oid][0], v24(oid), cfg))
+        if cfg.get("comp_enabled", True):
+            rest, comp_info = competition_filter(feed, cfg, rest, cands, book, v24, now, now_ms, skip, ev)
         total_exp = sum(mc.exposure(p) for p in positions.values())
         reserved = 0.0     # buying notional of the orders already kept / placed this run, all markets
         slots, evaluated = 0, 0
@@ -434,7 +488,8 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
                 evaluated += 1
                 if evaluated > cfg.get("max_new_market_evals", 12):
                     break
-            T = (spec["expiry"] - now) / YEAR
+            T = mc.effective_T(spec, now)          # averaging-adjusted for fox VWAP markets
+            ref = fox_reference(feed, spec, S, now_ms, cfg) if spec.get("settle") == "fox_vwap" else None
             hrs = feed.candles(spec["underlying"], "1h", now_ms - 7 * 86400 * 1000, now_ms)
             s_real = mc.realized_vol_from_closes([float(c["c"]) for c in hrs]) if hrs else None
             # book-implied sigma from the busiest two-sided same-underlying market (mid 5-95c)
@@ -445,7 +500,7 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
                            key=lambda q: -v24(q))
             if peers:
                 q = peers[0]; ps = cands[q][0]
-                s_imp = mc.implied_vol((book[q]["bid"] + book[q]["ask"]) / 2, S, ps["strike"], (ps["expiry"] - now) / YEAR)
+                s_imp = mc.implied_vol((book[q]["bid"] + book[q]["ask"]) / 2, S, ps["strike"], mc.effective_T(ps, now))
             mtype = gr.market_type(spec)
             lp = gr.learned(L.get("learning"), cfg, mtype)        # width x1.0 / configured vol weight until a gate is met
             sig = mc.blend_sigma(s_real, s_imp, spec["stock"], dict(cfg, vol_realized_weight=lp["vol_w"]))
@@ -463,9 +518,10 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
                 ev("bad_book", outcome=oid, reason=bad, book=[b.get("bid"), b.get("ask")])
             fm = mc.fee_mult(o, cfg) if o.get("name") else (L.spec(oid)[1] or 1.0)
             L.db.execute("INSERT INTO marks(run_id, ts, outcome, S, sigma_realized, sigma_implied, sigma, fair, lo, hi, book_bid, book_ask,"
-                         " mid, width, fee_mult, width_mult, vol_w, market_type) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                         " mid, width, fee_mult, width_mult, vol_w, market_type, ref_source, ref_gap, T_eff)"
+                         " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                          (run_id, now, oid, S, s_real, s_imp, sig, fv["fair"], fv["lo"], fv["hi"], b.get("bid"), b.get("ask"), mid, w, fm,
-                          lp["width_mult"], lp["vol_w"], mtype))
+                          lp["width_mult"], lp["vol_w"], mtype, (ref or {}).get("source", "HL perp mid"), (ref or {}).get("gap"), T))
             L.remember_market(spec, fm, o.get("description", ""), now)   # so a priced-but-skipped market can be calibrated
             if not is_held and abs(fv["fair"] - mid) > cfg["max_model_gap"]:
                 skip(oid, f"model {fv['fair']*100:.1f}c vs mid {mid*100:.1f}c (gap > {cfg['max_model_gap']*100:.0f}c)",
@@ -491,7 +547,8 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
             worked[oid] = dict(oid=oid, spec=spec, state="reduce only (bad book)" if bad else ("reduce" if p["qty"] else "quote"),
                                pos=p, want=want, keep=keep, place=place, notes=notes, guard=guard,
                                fair=dict(fair=fv["fair"], lo=fv["lo"], hi=fv["hi"], S=S, sigma=sig, s_real=s_real, s_imp=s_imp,
-                                         w=w, bid=b.get("bid"), ask=b.get("ask"), fm=fm, wm=lp["width_mult"], vw=lp["vol_w"]))
+                                         w=w, bid=b.get("bid"), ask=b.get("ask"), fm=fm, wm=lp["width_mult"], vw=lp["vol_w"],
+                                         ref=ref, comp=comp_info.get(oid), mtype=mtype))
         # A later feed can flag an earlier market in a multi-asset story.
         for oid, m in list(worked.items()):
             if not m["want"] or oid in headline_blocks:
@@ -592,7 +649,7 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
         ev("grading_error", error=traceback.format_exc()[-1200:])
     top_skips = dict(sorted(skip_reasons.items(), key=lambda kv: -kv[1])[:8])
     for k, v in skip_reasons.items():   # always show the book-guard counts, even when outside the top 8
-        if "book" in k or "spread" in k or k.startswith(RULE_KEYS):
+        if "book" in k or "spread" in k or k.startswith(RULE_KEYS) or k.startswith("competition"):
             top_skips.setdefault(k, v)
     ev("run", run_id=run_id, status=status, market=chosen, markets=list(worked), quotes_new=quotes_posted, quotes_kept=len(kept),
        fills=nfills, equity=round(equity, 4), cash=round(cash, 4), realized=round(realized_tot, 4), unrealized=round(unreal, 4),
@@ -604,7 +661,7 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
     write_reports(L, data_dir, cfg, now, dict(run_id=run_id, status=status, worked=worked, fills=run_fills, settles=run_settles,
                                                 positions=positions, cash=cash, inv_value=inv_value, equity=equity,
                                                 realized=realized_tot, unreal=unreal, fees=fees_tot, note=note, skips=top_skips,
-                                                dd=dd, outs=outs, posted=posted, kept=kept))
+                                                dd=dd, outs=outs, posted=posted, kept=kept, comp=comp_info))
     L.db.close()
     if tripwire.checked:
         errors = sum(e["kind"] == "headline_error" for e in events)
@@ -612,6 +669,39 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
     log(f"run {run_id}: {status} markets={list(worked)} new={quotes_posted} kept={len(kept)} fills={nfills} equity={equity:.4f}")
     return dict(run_id=run_id, status=status, market=chosen, markets=list(worked), quotes=resting_now, new_quotes=posted,
                 kept_quotes=kept, fills=nfills, equity=equity, skips=top_skips)
+
+
+def competition_filter(feed, cfg, rest, cands, book, v24, now, now_ms, skip, ev):
+    """Drop not-held markets that fail eligibility or the competition filter; rank the rest by opportunity score
+    (higher first, the old SOL > ETH > BTC > stocks order breaks ties). Returns (ranked oids, {oid: info})."""
+    elig = []
+    for oid in rest:
+        why = mc.eligibility(cands[oid][0], None, book.get(oid), v24(oid), now, cfg, held=False)
+        if why:
+            skip(oid, why)
+        else:
+            elig.append(oid)
+    cap = int(cfg.get("comp_max_markets", 30))
+    for oid in elig[cap:]:
+        skip(oid, f"competition: not scored (over {cap} markets this run)", "competition: not scored")
+    elig = elig[:cap]
+    coins = [c for oid in elig for c in (f"#{oid}0", f"#{oid}1")]
+    with ThreadPoolExecutor(4) as ex:
+        tr = dict(zip(coins, ex.map(feed.trades, coins)))
+    info, keep = {}, []
+    for i, oid in enumerate(elig):
+        c = mc.competition(tr.get(f"#{oid}0") or [], tr.get(f"#{oid}1") or [], book.get(oid), v24(oid), now_ms, cfg)
+        info[oid] = c
+        if c["skip"]:
+            skip(oid, f"{c['skip']} (spread {(c['spread'] or 0)*100:.1f}c, competitors {c['competitors']})", c["skip"])
+        else:
+            keep.append((-c["score"], i, oid))
+    keep.sort()
+    if info:
+        ev("competition", markets=[dict(outcome=oid, score=c["score"], spread=c["spread"], competitors=c["competitors"],
+                                        known_bots=c["known_bots"], two_sided=c["two_sided"], prints=c["prints"],
+                                        skip=c["skip"]) for oid, c in info.items()])
+    return [oid for _, _, oid in keep], info
 
 
 RULE_KEYS = ("US hours", "earnings", "macro", "shock breaker", "calendar", "headline tripwire")
@@ -770,6 +860,8 @@ def market_name(spec):
         return ""
     exp = datetime.fromtimestamp(spec["expiry"], timezone.utc)
     kind = "daily" if spec["kind"] == "Recurring" else spec.get("venue", "")
+    if spec.get("settle") == "fox_vwap":
+        kind = f"fox {spec.get('avg_window_sec') or 60:g}s VWAP"
     return f"{spec['underlying']} >= {spec['strike']:g} at {exp:%m-%d %H:%M} UTC ({kind})"
 
 
@@ -815,7 +907,26 @@ def write_reports(L, data_dir, cfg, now, r):
                 lines.append(f"- **#{oid} model:** perp {f['S']:g}, sigma {f['sigma']*100:.1f}% (realized {fmt_pct(f['s_real'])}, "
                              f"book-implied {fmt_pct(f['s_imp'])}, realized weight {f.get('vw', cfg['vol_realized_weight']):.2f}), "
                              f"half-width {fmt_c(f['w'])} (width x{f.get('wm', 1.0):.2f}), fee x{f['fm']:g}"
+                             + (f"; type {gr.TYPE_LABELS.get(f.get('mtype'), f.get('mtype'))}" if f.get("mtype") else "")
+                             + (f"; reference **{f['ref']['source']}**, recent-print VWAP gap "
+                                f"{'n/a' if f['ref']['gap'] is None else format(f['ref']['gap']*1e4, '+.1f') + ' bp'} "
+                                f"({f['ref']['n']} prints), {m['spec'].get('avg_window_sec') or 60:g}s averaging in the variance"
+                                if f.get("ref") else "")
+                             + (f"; competition score {f['comp']['score']:g} ({f['comp']['competitors']} bot/two-sided makers)"
+                                if f.get("comp") else "")
                              + (f"; `{desc}`" if desc else ""))
+    if r.get("comp"):
+        lines += ["", "## Competition filter (this run)", "",
+                  f"Not-held markets that passed the other filters, scored on public prints of the last "
+                  f"{cfg.get('comp_window_hours', 6):g}h. Skip when the spread is under {cfg.get('comp_min_spread', 0.02)*100:g}c "
+                  f"or {cfg.get('comp_max_competitors', 2)}+ known-bot / two-sided-maker addresses traded.", "",
+                  "| Market | Spread | Prints | Known bots | Two-sided makers | Score | Result |",
+                  "| :--- | ---: | ---: | ---: | ---: | ---: | :--- |"]
+        for oid, c in sorted(r["comp"].items(), key=lambda kv: (kv[1]["skip"] is not None, -kv[1]["score"]))[:15]:
+            o = r["outs"].get(oid) or {}
+            sp_, _ = mc._spec(o, cfg) if o else (None, None)
+            lines.append(f"| #{oid} {market_name(sp_)} | {fmt_c(c['spread'])} | {c['prints']} | {c['known_bots']} | {c['two_sided']} | "
+                         f"{c['score']:g} | {c['skip'] or 'ok'} |")
     if r["skips"]:
         lines += ["", "## Why markets were skipped (this run)", "", "| Reason | Markets |", "| :--- | ---: |"]
         lines += [f"| {k} | {v} |" for k, v in r["skips"].items()]

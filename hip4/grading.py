@@ -49,7 +49,8 @@ CREATE TABLE IF NOT EXISTS tuning_changes(id INTEGER PRIMARY KEY AUTOINCREMENT, 
   market_type TEXT, param TEXT, old REAL, new REAL, n INT, metric REAL, reason TEXT);
 """
 
-TYPE_LABELS = {"crypto_daily": "crypto daily", "crypto_binary": "crypto binary", "stock_index": "stock/index binary"}
+TYPE_LABELS = {"crypto_daily": "crypto daily", "crypto_binary": "crypto binary", "stock_index": "stock/index binary",
+               "crypto_fox_vwap": "crypto daily (fox VWAP)"}
 TYPES = list(TYPE_LABELS)
 
 
@@ -59,6 +60,8 @@ def market_type(spec: dict | None) -> str:
         return "unknown"
     if spec.get("stock"):
         return "stock_index"
+    if spec.get("settle") == "fox_vwap":
+        return "crypto_fox_vwap"     # own type: own markouts, calibration and tuning gates
     return "crypto_daily" if spec.get("kind") == "Recurring" else "crypto_binary"
 
 
@@ -312,7 +315,7 @@ def grade(L, feed, cfg, now, run_id, ev, outs=None, settle_fn=None):
         if not m:
             continue
         ts, S, sr, si, fair, mid = m
-        T = (sp["expiry"] - ts) / YEAR
+        T = mc.effective_T(sp, ts)
         fr = mc.p_above(S, sp["strike"], sr, T) if (S and sr) else None
         fi = mc.p_above(S, sp["strike"], si, T) if (S and si) else None
         db.execute("INSERT INTO calibration VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",

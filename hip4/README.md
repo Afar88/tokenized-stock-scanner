@@ -191,6 +191,52 @@ Runs at the end of every run (an error there is logged as `grading_error` and ne
   Every change goes to `tuning_changes`, `events.jsonl` (`tuning_change`) and the reports with its reason. With
   `learning_enabled` false the run uses x1.0 and the configured vol weight. All thresholds are `learn_*` config keys.
 
+## Outfox ("fox") VWAP binaries and the competition filter (added 2026-12-29)
+
+**What they are.** Venue `fox` lists `template:binaryPrice` markets such as #91880
+`perp:BTC|priceDescription:1s VWAP (size weighted; carry; 1d) https://outfox.trade/explorer/?perp=BTC|seconds:60|threshold:48600|time:20261229-2100`
+(a second wording, `trade-second-vwap-v2 price grid`, is the same thing). The template settles on the `seconds`-second
+average of the named price ending at `time`; for these the price is Outfox's 1-second, size-weighted VWAP of the
+**Hyperliquid perp's own trades** (carried forward through seconds with no trade). Daily rounds expire 21:00 UTC; BTC,
+ETH and HYPE are listed (HYPE was added to `crypto_priority`). Fox also lists 5m/15m/1h rounds and xyz:* (CL, ANT) rounds:
+the 6h-to-expiry rule and the same-day stock rule keep those out.
+
+**Outfox price data.** No keyless Outfox API was usable: `outfox.trade`, `outfox.trade/explorer/` and `outfox.trade/api/`
+answer **HTTP 451 "not available in your region"** to the sandbox and would to US-hosted GitHub runners
+(`api.outfox.trade` does not resolve). Since the index is built from HL perp trades, the bot uses the **HL perp mid as a
+proxy** for the reference price and records, each run, the gap between that mid and the size-weighted VWAP of the perp's
+last public prints inside the 60 s window (`recentTrades`, ~10 prints, so it is a spot check). Reports and the `marks`
+table (`ref_source`, `ref_gap`) say **proxy**. Third-party pages that describe these rounds: usehyperodds.com/deployers/outfox,
+hip4markets.com/predictions/91880.
+
+**Fair value.** The existing driftless lognormal model with S = the proxy reference. The settlement average over the last
+A = 60 s cuts the variance: for a Brownian path with tau to expiry, Var(average) = (tau - A) + A/3 = **tau - 2A/3**
+(and tau^3 / (3A^2) once inside the window), so `T_eff = averaged_T(T, 60)` replaces T in the fair, the band and the
+peer implied vol (`marks.T_eff`). A Monte Carlo test checks the formula. At hours to expiry the change is ~40 s of
+variance, i.e. tiny.
+
+**Fees.** `fee_mult = max(1, 2 x deployerFeeScale)` as before. Fox publishes **no** `deployerFeeScale`; a third-party venue
+without one is charged `third_party_fee_mult_default` = **2x** on closing and settlement fees (conservative; Outfox
+advertises a 0% deployer fee, which would be 1x).
+
+**Settlement.** 1) `settledOutcome.settleFraction` from the public info API (the deployer-signed on-chain result; pruned after
+a while); 2) otherwise a **proxy**: the typical price (o+h+l+c)/4 of the HL perp 1m candle ending at expiry vs the strike,
+after a 5 min wait. The settlement `source` says which one.
+
+**Self-grading.** Fox markets are their own market type, **crypto daily (fox VWAP)** (`crypto_fox_vwap`): own markouts,
+calibration rows and tuning gates.
+
+**Competition filter** (`comp_*` keys; port of the 2026-12-29 competition study). For each not-held market that passes the
+other filters (at most `comp_max_markets` = 30 per run), the run reads `recentTrades` for the YES and NO coins and keeps the
+prints of the last 6h. Maker = the non-aggressor in `users` (buying NO = selling YES). It **skips** a market when the book
+spread is **under 2c**, or when **2 or more** distinct addresses are known multi-market bots (`comp_bots`, 14 addresses)
+or two-sided makers. Survivors are ranked by the study's score
+`min(spread_c, 15) x min(1, vol24/200)^0.5 x min(1, takers/3) / (1 + two_sided + bots + 0.5 x repeat_two_sided)`,
+highest first (old SOL > ETH > BTC > stocks order breaks ties). Held markets are never filtered. The report has a
+"Competition filter" table. `recentTrades` returns only ~10 prints per coin, so on a busy market the window is shorter
+than 6h. Extra exclusions: `exclude_underlyings` (list) and `exclude_same_day_stock` (xyz:* strikes within 24h are never
+opened). Sports, touch, range/scalar and external-feed markets stay excluded by type.
+
 ## Output (branch `hip4-data`)
 
 - `hip4_paper.sqlite`: `runs`, `run_markets` (one row per market worked per run), `orders` (`kept_runs` counts the
