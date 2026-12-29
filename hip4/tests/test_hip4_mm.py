@@ -17,6 +17,10 @@ import mm_core as mc  # noqa: E402
 import paper_mm as pm  # noqa: E402
 
 CFG = dict(mc.DEFAULT_CONFIG)
+CFG1 = dict(CFG, max_markets=1)    # one market at a time (the older end-to-end flows)
+# the rules before 2026-12-29 ($10 minimum on every order, top-up rescue on): kept as regressions for the flags
+LEGACY = dict(CFG, min_order_usd=10.0, sell_min_usd=10.0, open_target_usd=11.0, max_exposure_usd=20.0,
+              max_markets=1, allow_topup=True, topup_max_exposure_usd=25.0)
 T0 = datetime(2026, 12, 28, 22, 0, tzinfo=timezone.utc).timestamp()   # 8h before the 06:00 UTC daily expiry
 
 
@@ -86,9 +90,14 @@ class QuoteWidth(unittest.TestCase):
         self.assertAlmostEqual(bid, 0.55); self.assertAlmostEqual(ask, 0.65)
 
     def test_sizes_are_whole_min_orders(self):
-        self.assertEqual(mc.shares_for(0.596, CFG), 17)   # 17 x 0.596 = 10.13
-        self.assertEqual(mc.shares_for(0.5, CFG), 20)
-        self.assertGreaterEqual(mc.shares_for(0.307, CFG) * 0.307, 10)
+        self.assertEqual(mc.shares_for(0.596, LEGACY), 17)   # 17 x 0.596 = 10.13
+        self.assertEqual(mc.shares_for(0.5, LEGACY), 20)
+        self.assertGreaterEqual(mc.shares_for(0.307, LEGACY) * 0.307, 10)
+        # default: $1 buy minimum
+        self.assertEqual(mc.shares_for(0.596, CFG), 2)        # 2 x 0.596 = 1.19
+        self.assertEqual(mc.shares_for(0.5, CFG), 2)
+        self.assertEqual(mc.shares_for(0.5, CFG, 3.0), 6)
+        self.assertEqual(mc.shares_for(0.5, CFG, 0.2), 2)     # never below the $1 minimum
 
 
 class Fills(unittest.TestCase):
@@ -154,27 +163,27 @@ class Expiry(unittest.TestCase):
 
 
 class Inventory(unittest.TestCase):
-    def test_flat_two_sided_open_target(self):
+    def test_flat_two_sided_open_target_legacy_10usd(self):
         s = mc.market_spec(recurring())
-        want, _ = mc.desired_orders(s, mc.empty_position(1), 0.64, 0.03, dict(bid=0.60, ask=0.68), 30, CFG)
+        want, _ = mc.desired_orders(s, mc.empty_position(1), 0.64, 0.03, dict(bid=0.60, ask=0.68), 30, LEGACY)
         self.assertEqual([w["side"] for w in want], ["bid", "ask"])
         for w in want:   # sized to open_target_usd ($11), whole shares
             px = w["px"] if w["side"] == "bid" else 1 - w["px"]
             self.assertGreaterEqual(w["qty"] * px, 11); self.assertLess((w["qty"] - 1) * px, 11)
         # cash too short for 2 x $11 but enough for 2 x $10: falls back to the minimum
-        want, _ = mc.desired_orders(s, mc.empty_position(1), 0.64, 0.03, dict(bid=0.60, ask=0.68), 21, CFG)
+        want, _ = mc.desired_orders(s, mc.empty_position(1), 0.64, 0.03, dict(bid=0.60, ask=0.68), 21, LEGACY)
         self.assertEqual(len(want), 2)
         for w in want:
             px = w["px"] if w["side"] == "bid" else 1 - w["px"]
             self.assertGreaterEqual(w["qty"] * px, 10); self.assertLess((w["qty"] - 1) * px, 10)
         # open_target_usd is configurable and never below the minimum
         want, _ = mc.desired_orders(s, mc.empty_position(1), 0.64, 0.03, dict(bid=0.60, ask=0.68), 30,
-                                    dict(CFG, open_target_usd=5))
-        self.assertEqual(want[0]["qty"], mc.shares_for(want[0]["px"], CFG))
+                                    dict(LEGACY, open_target_usd=5))
+        self.assertEqual(want[0]["qty"], mc.shares_for(want[0]["px"], LEGACY))
 
     def test_open_target_survives_small_adverse_move(self):
         # a full $11 open at 54.3c NO still reduces for >= $10 after a ~6c adverse move; a $10 open does not
-        q11, q10 = mc.shares_for(0.543, CFG, 11.0), mc.shares_for(0.543, CFG)
+        q11, q10 = mc.shares_for(0.543, LEGACY, 11.0), mc.shares_for(0.543, LEGACY)
         self.assertEqual((q10, q11), (19, 21))
         self.assertGreaterEqual(q11 * 0.48, 10); self.assertLess(q10 * 0.48, 10)
 
@@ -190,27 +199,27 @@ class Inventory(unittest.TestCase):
     def test_partial_below_min_topup_within_cap(self):
         s = mc.market_spec(recurring())
         p = dict(outcome=1, side="YES", qty=4, avg=0.60)   # $2.4: cannot post a $10 reducing order
-        want, notes = mc.desired_orders(s, p, 0.64, 0.02, dict(bid=0.60, ask=0.68), 27, CFG)
+        want, notes = mc.desired_orders(s, p, 0.64, 0.02, dict(bid=0.60, ask=0.68), 27, LEGACY)
         self.assertEqual([(w["side"], w["purpose"]) for w in want], [("bid", "topup")])
         p = dict(outcome=1, side="YES", qty=16, avg=0.70)  # $11.2 held, top-up passes $20 but not $25: rescue
-        want, notes = mc.desired_orders(s, p, 0.40, 0.02, dict(bid=0.38, ask=0.46), 20, CFG)
+        want, notes = mc.desired_orders(s, p, 0.40, 0.02, dict(bid=0.38, ask=0.46), 20, LEGACY)
         self.assertEqual([(w["side"], w["purpose"]) for w in want], [("bid", "topup")])
         self.assertTrue(any("rescue" in n for n in notes))
         self.assertLessEqual(mc.exposure(p) + want[0]["qty"] * want[0]["px"], 25 + 1e-9)
         # the rescue is off when topup_max_exposure_usd is set back to the per-market cap
         want, notes = mc.desired_orders(s, p, 0.40, 0.02, dict(bid=0.38, ask=0.46), 20,
-                                        dict(CFG, topup_max_exposure_usd=20))
+                                        dict(LEGACY, topup_max_exposure_usd=20))
         self.assertEqual(want, []); self.assertTrue(any("rescue cap" in n for n in notes))
         p = dict(outcome=1, side="YES", qty=20, avg=0.75)  # $15 held: a $10.26 top-up would pass $25
-        want, notes = mc.desired_orders(s, p, 0.40, 0.02, dict(bid=0.38, ask=0.46), 20, CFG)
+        want, notes = mc.desired_orders(s, p, 0.40, 0.02, dict(bid=0.38, ask=0.46), 20, LEGACY)
         self.assertEqual(want, []); self.assertTrue(any("rescue cap" in n for n in notes))
 
     def test_exposure_cap_and_cash(self):
         s = mc.market_spec(recurring())
-        cfg = dict(CFG, max_exposure_usd=5)
+        cfg = dict(LEGACY, max_exposure_usd=5)
         want, notes = mc.desired_orders(s, mc.empty_position(1), 0.64, 0.03, dict(bid=0.60, ask=0.68), 30, cfg)
         self.assertEqual(want, [])
-        want, notes = mc.desired_orders(s, mc.empty_position(1), 0.64, 0.03, dict(bid=0.60, ask=0.68), 12, CFG)
+        want, notes = mc.desired_orders(s, mc.empty_position(1), 0.64, 0.03, dict(bid=0.60, ask=0.68), 12, LEGACY)
         self.assertEqual(want, []); self.assertTrue(any("cash" in n for n in notes))
 
     def test_fill_accounting_open_free_close_maker_fee(self):
@@ -262,22 +271,26 @@ class BadBook(unittest.TestCase):
         self.assertEqual([(w["side"], w["purpose"], w["qty"]) for w in want], [("ask", "reduce", 18)])
         self.assertAlmostEqual(want[0]["px"], 0.66)            # fair + w, not pinned next to the 99.98c placeholder
         p = dict(outcome=1, side="YES", qty=4, avg=0.60)        # stuck on a bad book: no top-up, hold
-        want, notes = mc.desired_orders(s, p, 0.64, 0.02, dict(bid=0.0002, ask=0.9998), 27, CFG, book_ok=False)
+        want, notes = mc.desired_orders(s, p, 0.64, 0.02, dict(bid=0.0002, ask=0.9998), 27, LEGACY, book_ok=False)
         self.assertEqual(want, []); self.assertTrue(any("no top-up" in n for n in notes))
+        # default ($0 sell minimum): the 4 shares just get a closing sell, even on a bad book
+        want, _ = mc.desired_orders(s, p, 0.64, 0.02, dict(bid=0.0002, ask=0.9998), 27, CFG, book_ok=False)
+        self.assertEqual([(w["side"], w["purpose"], w["qty"]) for w in want], [("ask", "reduce", 4)])
 
 
 class StuckPosition(unittest.TestCase):
     """Bug 2 (2026-12-29 02:23 UTC): 7 + 12 share partial fills left 19 NO @ 54.3c on #91871, worth ~$9.1-9.9:
-    under the $10 minimum to close, and the $10 top-up was refused by the $20 per-market cap."""
+    under the $10 minimum to close, and the $10 top-up was refused by the $20 per-market cap.
+    These run with LEGACY (the $10 rules, top-up on); the default rules close it directly (last test)."""
 
     def test_regression_19_no_rescue_topup_then_close(self):
         s = mc.market_spec(stock(**XYZ))
         p = dict(outcome=91871, side="NO", qty=19, avg=0.543)
         book = dict(bid=0.505, ask=0.525)                       # 02:33 UTC book, fair 51.6c
-        old = dict(CFG, topup_max_exposure_usd=20)              # the old rule: refused, stuck
+        old = dict(LEGACY, topup_max_exposure_usd=20)              # the old rule: refused, stuck
         want, notes = mc.desired_orders(s, dict(p), 0.516, 0.015, book, 19.683, old)
         self.assertEqual(want, [])
-        want, notes = mc.desired_orders(s, dict(p), 0.516, 0.015, book, 19.683, CFG)
+        want, notes = mc.desired_orders(s, dict(p), 0.516, 0.015, book, 19.683, LEGACY)
         self.assertEqual(len(want), 1)
         t = want[0]
         self.assertEqual((t["side"], t["purpose"]), ("ask", "topup"))   # ask = buy NO at 1 - px
@@ -288,9 +301,9 @@ class StuckPosition(unittest.TestCase):
         self.assertTrue(any("rescue" in n for n in notes))
         # the top-up fills (even partially): the next quote is the reduce for the whole position
         q = dict(p)
-        mc.apply_fill(q, "ask", t["px"], 9, 2.0, CFG)           # a half-print partial of the top-up
+        mc.apply_fill(q, "ask", t["px"], 9, 2.0, LEGACY)           # a half-print partial of the top-up
         self.assertEqual((q["side"], q["qty"]), ("NO", 28))
-        want, _ = mc.desired_orders(s, q, 0.516, 0.015, book, 19.683 - 9 * no_px, CFG)
+        want, _ = mc.desired_orders(s, q, 0.516, 0.015, book, 19.683 - 9 * no_px, LEGACY)
         self.assertEqual([(w["side"], w["purpose"], w["qty"]) for w in want], [("bid", "reduce", 28)])
         self.assertGreaterEqual(28 * (1 - want[0]["px"]), 10)
 
@@ -298,14 +311,22 @@ class StuckPosition(unittest.TestCase):
         # 09:13 UTC: fair 45.7c, book 47.1/48.7: selling 19 NO at 55.8c is $10.60, so the reduce is posted directly
         s = mc.market_spec(stock(**XYZ))
         p = dict(outcome=91871, side="NO", qty=19, avg=0.543)
-        want, _ = mc.desired_orders(s, p, 0.457, 0.015, dict(bid=0.471, ask=0.487), 19.683, CFG)
+        want, _ = mc.desired_orders(s, p, 0.457, 0.015, dict(bid=0.471, ask=0.487), 19.683, LEGACY)
         self.assertEqual([(w["side"], w["purpose"], w["qty"]) for w in want], [("bid", "reduce", 19)])
 
     def test_topup_never_spends_cash_we_do_not_have(self):
         s = mc.market_spec(stock(**XYZ))
         p = dict(outcome=91871, side="NO", qty=19, avg=0.543)
-        want, notes = mc.desired_orders(s, p, 0.516, 0.015, dict(bid=0.505, ask=0.525), 5.0, CFG)
+        want, notes = mc.desired_orders(s, p, 0.516, 0.015, dict(bid=0.505, ask=0.525), 5.0, LEGACY)
         self.assertEqual(want, []); self.assertTrue(any("cash" in n for n in notes))
+
+
+    def test_default_rules_close_19_no_directly(self):
+        s = mc.market_spec(stock(**XYZ))
+        p = dict(outcome=91871, side="NO", qty=19, avg=0.543)
+        want, notes = mc.desired_orders(s, p, 0.516, 0.015, dict(bid=0.505, ask=0.525), 19.683, CFG)
+        self.assertEqual([(w["side"], w["purpose"], w["qty"]) for w in want], [("bid", "reduce", 19)])
+        self.assertFalse(any("top-up" in n for n in notes))
 
 
 class Settlement(unittest.TestCase):
@@ -386,6 +407,7 @@ class EndToEnd(unittest.TestCase):
         shutil.rmtree(self.d)
 
     def test_quote_fill_reduce_settle(self):
+        CFG = CFG1
         f = FakeFeed()
         r = pm.run(self.d, CFG, feed=f, now=T0, log=lambda *a: None)
         self.assertEqual(r["status"], "OK"); self.assertEqual(r["market"], 90905)   # SOL first
@@ -464,6 +486,7 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(r["skips"].get("empty/one-sided book"), 2)
 
     def test_book_goes_bad_mid_life_reduce_only_then_leave(self):
+        CFG = CFG1
         f = FakeFeed()
         r = pm.run(self.d, CFG, feed=f, now=T0, log=lambda *a: None)
         bid = next(q for q in r["quotes"] if q["side"] == "bid")
@@ -487,7 +510,8 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(sorted(q["purpose"] for q in r["quotes"]), ["open", "open"])
 
     def test_stuck_19_no_ledger_rescued_and_closed(self):
-        """Regression on a ledger shaped like hip4-data at 02:33 UTC: 19 NO @ 54.3c on #91871, cash $19.683."""
+        """Regression on a ledger shaped like hip4-data at 02:33 UTC: 19 NO @ 54.3c on #91871, cash $19.683 (LEGACY rules)."""
+        CFG = LEGACY
         f = FakeFeed()
         o = stock(**XYZ)
         f.outcomes = [o]; f.vol = {"#918710": 5000.0}
@@ -531,6 +555,314 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(r["status"], "PAUSED"); self.assertEqual(r["quotes"], [])
         r = pm.run(self.d, CFG, feed=f, now=T0 + 1200, log=lambda *a: None)
         self.assertEqual(r["status"], "PAUSED")
+
+
+# ---------------------------------------------------------------- 2026-12-29: $1 buys, any-size closing sells,
+# 3 markets x $3 quotes within $10 / $30, resting quotes that persist across runs
+class SmallOrders(unittest.TestCase):
+    def test_flat_quotes_target_3usd(self):
+        s = mc.market_spec(recurring())
+        want, _ = mc.desired_orders(s, mc.empty_position(1), 0.64, 0.03, dict(bid=0.60, ask=0.68), 30, CFG)
+        self.assertEqual([(w["side"], w["purpose"]) for w in want], [("bid", "open"), ("ask", "open")])
+        for w in want:
+            px = w["px"] if w["side"] == "bid" else 1 - w["px"]
+            self.assertGreaterEqual(w["qty"] * px, 3); self.assertLess((w["qty"] - 1) * px, 3)
+        # a budget too small for 2 x $3 falls back to the $1 buy minimum
+        want, _ = mc.desired_orders(s, mc.empty_position(1), 0.64, 0.03, dict(bid=0.60, ask=0.68), 3, CFG)
+        self.assertEqual(len(want), 2)
+        self.assertLessEqual(sum(mc.buy_notional(w, None) for w in want), 3)
+        for w in want:
+            px = w["px"] if w["side"] == "bid" else 1 - w["px"]
+            self.assertGreaterEqual(w["qty"] * px, 1)
+        # under $1 + $1: nothing
+        want, notes = mc.desired_orders(s, mc.empty_position(1), 0.64, 0.03, dict(bid=0.60, ask=0.68), 1.5, CFG)
+        self.assertEqual(want, []); self.assertTrue(any("cash" in n for n in notes))
+
+    def test_sub_1usd_closing_sell(self):
+        s = mc.market_spec(recurring())
+        p = dict(outcome=1, side="YES", qty=2, avg=0.15)           # 2 YES: worth ~30c, far under $1
+        want, notes = mc.desired_orders(s, p, 0.14, 0.015, dict(bid=0.12, ask=0.17), 30, CFG)
+        self.assertEqual([(w["side"], w["purpose"], w["qty"]) for w in want], [("ask", "reduce", 2)])
+        self.assertLess(want[0]["qty"] * want[0]["px"], 1.0)
+        self.assertEqual(mc.buy_notional(want[0], p), 0.0)       # a closing sell reserves no cash
+        p = dict(outcome=1, side="NO", qty=1, avg=0.856)           # 1 NO share sold at 14.4c (the order-history example)
+        want, _ = mc.desired_orders(s, p, 0.87, 0.015, dict(bid=0.84, ask=0.86), 30, CFG)
+        self.assertEqual([(w["side"], w["purpose"], w["qty"]) for w in want], [("bid", "reduce", 1)])
+        self.assertLess(1 - want[0]["px"], 1.0)
+        # sell_min_usd is a flag: with a $1 sell minimum and top-up off, a 30c position is held, not topped up
+        want, notes = mc.desired_orders(s, dict(outcome=1, side="YES", qty=2, avg=0.15), 0.14, 0.015,
+                                        dict(bid=0.12, ask=0.17), 30, dict(CFG, sell_min_usd=1.0))
+        self.assertEqual(want, []); self.assertTrue(any("top-up off" in n for n in notes))
+
+    def test_topup_off_by_default(self):
+        self.assertFalse(CFG["allow_topup"]); self.assertEqual(CFG["sell_min_usd"], 0.0); self.assertEqual(CFG["min_order_usd"], 1.0)
+        self.assertEqual((CFG["open_target_usd"], CFG["max_markets"], CFG["max_exposure_usd"], CFG["max_total_exposure_usd"]),
+                         (3.0, 3, 10.0, 30.0))
+
+    def test_per_market_cap(self):
+        s = mc.market_spec(recurring())
+        want, notes = mc.desired_orders(s, mc.empty_position(1), 0.64, 0.03, dict(bid=0.60, ask=0.68), 30,
+                                        dict(CFG, open_target_usd=12))
+        self.assertEqual(want, [])                                  # each $12 quote is over the $10 per-market cap
+        self.assertTrue(any("exposure cap" in n for n in notes))
+
+
+class Persistence(unittest.TestCase):
+    def test_reconcile_keeps_within_tolerance(self):
+        ex = [dict(id=1, side="bid", px=0.600, remaining=5, purpose="open"),
+              dict(id=2, side="ask", px=0.680, remaining=10, purpose="open")]
+        want = [dict(side="bid", px=0.604, qty=5, purpose="open"), dict(side="ask", px=0.690, qty=10, purpose="open")]
+        keep, cancel, place = mc.reconcile(ex, want, CFG)
+        self.assertEqual([e["id"] for e, _ in keep], [1])           # 0.4c move: kept
+        self.assertEqual([e["id"] for e in cancel], [2])            # 1.0c move: cancelled and re-placed
+        self.assertEqual([d["px"] for d in place], [0.690])
+        keep, cancel, place = mc.reconcile(ex, want, dict(CFG, requote_tolerance=0.0))
+        self.assertEqual(keep, []); self.assertEqual(len(place), 2)
+
+    def test_reconcile_side_purpose_and_reduce_size(self):
+        ex = [dict(id=1, side="ask", px=0.66, remaining=3, purpose="reduce")]
+        keep, _, _ = mc.reconcile(ex, [dict(side="ask", px=0.662, qty=3, purpose="reduce")], CFG)
+        self.assertEqual(len(keep), 1)                              # partly filled reduce keeps its remaining size
+        keep, cancel, place = mc.reconcile(ex, [dict(side="ask", px=0.66, qty=5, purpose="reduce")], CFG)
+        self.assertEqual(keep, []); self.assertEqual(len(cancel), 1)   # position grew: re-place for the whole position
+        keep, _, _ = mc.reconcile(ex, [dict(side="ask", px=0.66, qty=3, purpose="open")], CFG)
+        self.assertEqual(keep, [])                                  # purpose changed
+        keep, _, _ = mc.reconcile(ex, [dict(side="bid", px=0.66, qty=3, purpose="reduce")], CFG)
+        self.assertEqual(keep, [])                                  # side changed
+
+    def test_trades_seen_never_double_counts(self):
+        tr = [dict(px="0.5", sz="10", time=1000, tid=1), dict(px="0.5", sz="10", time=2000, tid=2),
+              dict(px="0.5", sz="10", time=2000, tid=3)]
+        seen = mc.update_seen(tr, None)
+        self.assertEqual(seen, [2000, ["2", "3"]])
+        self.assertEqual(mc.fresh_trades(tr, seen), [])
+        tr2 = tr + [dict(px="0.5", sz="10", time=2000, tid=4), dict(px="0.5", sz="10", time=3000, tid=5)]
+        self.assertEqual([t["tid"] for t in mc.fresh_trades(tr2, seen)], [4, 5])
+        self.assertEqual(mc.update_seen([], seen), seen)
+        self.assertEqual(mc.update_seen(tr[:1], seen), seen)       # an older window never moves the mark back
+
+
+def realized_from_fake(base):
+    s = T0 * 1000
+    return mc.realized_vol_from_closes([base * math.exp(0.006 * ((-1) ** i)) for i in range(168)])
+
+
+def fair_book(S, K, exp, now, stock=False, half=0.03):
+    sig = realized_from_fake(S) * (1.3 if stock else 1.0)
+    f = mc.p_above(S, K, sig, (exp - now) / pm.YEAR)
+    return dict(bid=round(f - half, 3), ask=round(f + half, 3))
+
+
+class MultiMarketFeed(FakeFeed):
+    """SOL, ETH, BTC daily markets plus an NVDA binary, all eligible and priced at the model."""
+
+    def __init__(self):
+        super().__init__()
+        exp = mc.market_spec(recurring())["expiry"]
+        self.outcomes = [recurring(90905, "SOL", 59.1), recurring(90902, "ETH", 1556.4), recurring(90903, "BTC", 48100),
+                         stock(87795, "xyz:NVDA", 145)]
+        self.mid = {"SOL": "59.5", "ETH": "1560", "BTC": "48000", "xyz:NVDA": "146"}
+        self.vol = {"#909050": 900.0, "#909020": 900.0, "#909030": 900.0, "#877950": 5000.0}
+        self.book = {"#909050": fair_book(59.5, 59.1, exp, T0), "#909020": fair_book(1560, 1556.4, exp, T0),
+                     "#909030": fair_book(48000, 48100, exp, T0),
+                     "#877950": fair_book(146, 145, mc.market_spec(stock(87795, "xyz:NVDA", 145))["expiry"], T0, stock=True)}
+
+
+class MultiMarket(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.d)
+
+    def reserved(self, quotes):
+        return sum(mc.buy_notional(q, None, q["qty"]) for q in quotes)
+
+    def test_three_markets_within_caps(self):
+        f = MultiMarketFeed()
+        r = pm.run(self.d, CFG, feed=f, now=T0, log=lambda *a: None)
+        self.assertEqual(r["status"], "OK")
+        self.assertEqual(r["markets"], [90905, 90902, 90903])      # top 3 by the ranking; NVDA not worked
+        self.assertEqual(len(r["quotes"]), 6)
+        for oid in r["markets"]:
+            qs = [q for q in r["quotes"] if q["outcome"] == oid]
+            self.assertEqual(sorted(q["side"] for q in qs), ["ask", "bid"])
+            for q in qs:
+                n = mc.buy_notional(q, None, q["qty"])
+                self.assertGreaterEqual(n, 3 - 1e-9); self.assertLess(n, 4)        # ~$3 each
+            self.assertLessEqual(self.reserved(qs), 10 + 1e-9)                   # $10 per market
+        self.assertLessEqual(self.reserved(r["quotes"]), 30 + 1e-9)                # $30 total
+        db = sqlite3.connect(os.path.join(self.d, "hip4_paper.sqlite"))
+        self.assertEqual(db.execute("SELECT COUNT(DISTINCT outcome) FROM run_markets").fetchone()[0], 3)
+        with open(os.path.join(self.d, "reports", "latest.md")) as fh:
+            latest = fh.read()
+        self.assertIn("## Markets", latest); self.assertIn("#90903", latest)
+        with open(os.path.join(self.d, "reports", "2026-12-28.md")) as fh:
+            day = fh.read()
+        self.assertIn("#90905 / #90902 / #90903", day)
+
+    def test_total_cap_squeezes_the_third_market(self):
+        f = MultiMarketFeed()
+        cfg = dict(CFG, open_target_usd=6.0)                     # 3 x (2 x $6) = $36 > $30
+        r = pm.run(self.d, cfg, feed=f, now=T0, log=lambda *a: None)
+        self.assertEqual(len(r["markets"]), 3)
+        self.assertLessEqual(self.reserved(r["quotes"]), 30 + 1e-9)
+        third = [q for q in r["quotes"] if q["outcome"] == r["markets"][2]]
+        self.assertLess(self.reserved(third), 12)                  # fell back toward the $1 minimum
+        r2 = pm.run(tempfile.mkdtemp(), dict(CFG, max_markets=2), feed=f, now=T0, log=lambda *a: None)
+        self.assertEqual(r2["markets"], [90905, 90902])            # max_markets is configurable
+
+    def test_held_market_counts_and_comes_first(self):
+        f = MultiMarketFeed()
+        r = pm.run(self.d, CFG, feed=f, now=T0, log=lambda *a: None)
+        btc_bid = next(q for q in r["quotes"] if q["outcome"] == 90903 and q["side"] == "bid")
+        f.now = T0 + 600
+        f.trade_rows["#909030"] = [dict(px=str(btc_bid["px"] - 0.01), sz=str(4 * btc_bid["qty"]), time=int((T0 + 300) * 1000), tid=1)]
+        r = pm.run(self.d, CFG, feed=f, now=T0 + 600, log=lambda *a: None)
+        self.assertEqual(r["fills"], 1)
+        self.assertEqual(r["markets"], [90903, 90905, 90902])      # held BTC first, then the top 2 others
+        btc = [q for q in r["quotes"] if q["outcome"] == 90903]
+        self.assertEqual([(q["side"], q["purpose"], q["qty"]) for q in btc], [("ask", "reduce", btc_bid["qty"])])
+        # SOL / ETH quotes did not move: kept with their original ids
+        self.assertEqual(len(r["kept_quotes"]), 4); self.assertEqual(len(r["new_quotes"]), 1)
+
+    def test_persistence_with_partial_fills(self):
+        f = FakeFeed()
+        r = pm.run(self.d, CFG1, feed=f, now=T0, log=lambda *a: None)
+        bid = next(q for q in r["quotes"] if q["side"] == "bid")
+        first_ids = sorted(q["order_id"] for q in r["quotes"])
+        # run 2: no trades, same prices -> both quotes kept (same ids, original placement time)
+        f.now = T0 + 600
+        r = pm.run(self.d, CFG1, feed=f, now=T0 + 600, log=lambda *a: None)
+        self.assertEqual(sorted(q["order_id"] for q in r["quotes"]), first_ids)
+        self.assertEqual(r["new_quotes"], []); self.assertTrue(all(q["kept"] for q in r["quotes"]))
+        # run 3: a print at T0+300 (before run 2, after the first placement) still counts: judged from the order's
+        # original placement time. It fills the whole bid.
+        f.now = T0 + 1200
+        f.trade_rows["#909050"] = [dict(px=str(bid["px"] - 0.01), sz=str(2 * bid["qty"]), time=int((T0 + 300) * 1000), tid=11)]
+        r = pm.run(self.d, CFG1, feed=f, now=T0 + 1200, log=lambda *a: None)
+        self.assertEqual(r["fills"], 1)
+        red = r["quotes"][0]
+        self.assertEqual((red["side"], red["purpose"], red["qty"]), ("ask", "reduce", bid["qty"]))
+        # run 4: the same print is still in recentTrades -> not counted again; a new print partly fills the reduce
+        f.now = T0 + 1800
+        part = 2                                                   # half of a 4-share print
+        f.trade_rows["#909050"].append(dict(px=str(red["px"] + 0.01), sz=str(2 * part), time=int((T0 + 1500) * 1000), tid=12))
+        r = pm.run(self.d, CFG1, feed=f, now=T0 + 1800, log=lambda *a: None)
+        self.assertEqual(r["fills"], 1)
+        db = sqlite3.connect(os.path.join(self.d, "hip4_paper.sqlite"))
+        left = bid["qty"] - part
+        self.assertEqual(db.execute("SELECT side, qty FROM positions").fetchone(), ("YES", left))
+        self.assertEqual([(q["order_id"], q["qty"], q["kept"]) for q in r["quotes"]], [(red["order_id"], left, True)])
+        placed = db.execute("SELECT placed_ms, remaining, status, kept_runs FROM orders WHERE id=?", (red["order_id"],)).fetchone()
+        self.assertEqual(placed[:3], (int((T0 + 1200) * 1000), left, "open")); self.assertEqual(placed[3], 1)
+        # run 5: nothing new -> no fills, the remainder keeps resting; run 6: a new print closes the rest
+        f.now = T0 + 2400
+        r = pm.run(self.d, CFG1, feed=f, now=T0 + 2400, log=lambda *a: None)
+        self.assertEqual(r["fills"], 0); self.assertEqual(r["quotes"][0]["order_id"], red["order_id"])
+        f.now = T0 + 3000
+        f.trade_rows["#909050"].append(dict(px=str(red["px"] + 0.02), sz=str(4 * left), time=int((T0 + 2700) * 1000), tid=13))
+        r = pm.run(self.d, CFG1, feed=f, now=T0 + 3000, log=lambda *a: None)
+        self.assertEqual(r["fills"], 1)
+        self.assertIsNone(db.execute("SELECT * FROM positions").fetchone())
+        self.assertEqual(db.execute("SELECT status, remaining FROM orders WHERE id=?", (red["order_id"],)).fetchone(), ("filled", 0))
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM fills").fetchone()[0], 3)
+        self.assertEqual(sorted(q["purpose"] for q in r["quotes"]), ["open", "open"])   # flat: quoting both sides again
+
+    def test_price_move_past_tolerance_requotes(self):
+        f = FakeFeed()
+        r = pm.run(self.d, CFG1, feed=f, now=T0, log=lambda *a: None)
+        ids = {q["order_id"] for q in r["quotes"]}
+        f.now = T0 + 600; f.mid = dict(f.mid, SOL="59.62")            # fair moves by more than 0.5c
+        r = pm.run(self.d, CFG1, feed=f, now=T0 + 600, log=lambda *a: None)
+        self.assertTrue(r["new_quotes"])
+        self.assertFalse({q["order_id"] for q in r["new_quotes"]} & ids)
+        db = sqlite3.connect(os.path.join(self.d, "hip4_paper.sqlite"))
+        self.assertGreaterEqual(db.execute("SELECT COUNT(*) FROM orders WHERE status='cancelled'").fetchone()[0], 1)
+
+
+OLD_SCHEMA = """
+CREATE TABLE state(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE runs(run_id INTEGER PRIMARY KEY, ts REAL, status TEXT, market INTEGER, market_name TEXT,
+  fair REAL, bid REAL, ask REAL, book_bid REAL, book_ask REAL, quotes_posted INT, fills INT, position TEXT,
+  cash REAL, inv_value REAL, equity REAL, realized REAL, unrealized REAL, fees REAL, note TEXT);
+CREATE TABLE markets(outcome INTEGER PRIMARY KEY, spec TEXT, fee_mult REAL, description TEXT, first_seen REAL);
+CREATE TABLE orders(id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INT, outcome INT, side TEXT, px REAL,
+  qty INT, remaining INT, purpose TEXT, placed_ms INTEGER, status TEXT, closed_ts REAL, fair REAL, width REAL,
+  book_bid REAL, book_ask REAL);
+CREATE TABLE fills(id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INT, ts REAL, outcome INT, order_id INT,
+  side TEXT, px REAL, qty INT, trade_tid TEXT, trade_px REAL, trade_time INTEGER, fee REAL, realized REAL,
+  reduced INT, opened INT);
+CREATE TABLE positions(outcome INTEGER PRIMARY KEY, side TEXT, qty INT, avg REAL);
+CREATE TABLE settlements(id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INT, ts REAL, outcome INT,
+  yes_settle REAL, settle_px REAL, source TEXT, side TEXT, qty INT, avg REAL, payout REAL, fee REAL, realized REAL);
+CREATE TABLE skips(run_id INT, ts REAL, outcome INT, reason TEXT);
+CREATE TABLE marks(run_id INT, ts REAL, outcome INT, S REAL, sigma_realized REAL, sigma_implied REAL,
+  sigma REAL, fair REAL, lo REAL, hi REAL, book_bid REAL, book_ask REAL, mid REAL, width REAL, fee_mult REAL);
+"""
+
+
+class LedgerMigration(unittest.TestCase):
+    """The hip4-data ledger as of 2026-12-29 09:53 UTC: 8 NO @ 54.237c on #91871 (expires 21:00 UTC), an open
+    17-share top-up ask from the old rules, and the pre-migration schema. It must load, keep its state and
+    close the 8 shares with a sub-$10 closing sell."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.d)
+
+    def test_old_ledger_loads_and_migrates(self):
+        now = datetime(2026, 12, 29, 10, 3, tzinfo=timezone.utc).timestamp()
+        o = stock(**XYZ)
+        db = sqlite3.connect(os.path.join(self.d, "hip4_paper.sqlite"))
+        db.executescript(OLD_SCHEMA)
+        for k, v in dict(cash="25.8356832", peak_equity="30.6305232", pause_until="0", realized="0.1746432",
+                         fees="0.0053568", capital_usd="30.0", started_at='"Tue 2026-12-29 12:05 AM WAT (UTC+01:00)"').items():
+            db.execute("INSERT INTO state VALUES (?,?)", (k, v))
+        db.execute("INSERT INTO positions VALUES (91871, 'NO', 8, 0.54237)")
+        db.execute("INSERT INTO markets VALUES (?,?,?,?,?)", (91871, __import__("json").dumps(mc.market_spec(o)), 2.0, o["description"], now - 36000))
+        db.execute("INSERT INTO runs(run_id, ts, status, market, market_name, equity, realized, unrealized, position, quotes_posted, fills)"
+                   " VALUES (69, ?, 'OK', 91871, 'x', 30.63, 0.17, 0.4, '#91871 8 NO @ 54.2c', 1, 0)", (now - 600,))
+        db.execute("INSERT INTO orders(id, run_id, outcome, side, px, qty, remaining, purpose, placed_ms, status)"
+                   " VALUES (51, 69, 91871, 'ask', 0.411, 17, 17, 'topup', ?, 'open')", (int((now - 600) * 1000),))
+        db.commit(); db.close()
+        f = MultiMarketFeed()
+        f.outcomes = f.outcomes + [o]; f.vol["#918710"] = 5000.0
+        f.mid["xyz:XYZ100"] = "27930"
+        f.book["#918710"] = dict(bid=0.40, ask=0.42)
+        f.now = now
+        cfg = dict(CFG, min_hours_to_expiry=0.0)                    # the fake daily markets expire at 06:00
+        f.outcomes = [x for x in f.outcomes if x["name"] != "Recurring"] + [recurring(90905, "SOL", 59.1, "20261230-0600"),
+                                                                            recurring(90902, "ETH", 1556.4, "20261230-0600")]
+        exp2 = mc.market_spec(recurring(exp="20261230-0600"))["expiry"]
+        f.book["#909050"] = fair_book(59.5, 59.1, exp2, now); f.book["#909020"] = fair_book(1560, 1556.4, exp2, now)
+        r = pm.run(self.d, cfg, feed=f, now=now, log=lambda *a: None)
+        self.assertEqual(r["markets"][0], 91871)                   # held market first
+        red = [q for q in r["quotes"] if q["outcome"] == 91871]
+        self.assertEqual([(q["side"], q["purpose"], q["qty"]) for q in red], [("bid", "reduce", 8)])
+        self.assertLess(8 * (1 - red[0]["px"]), 10)                 # a closing sell the old $10 rule refused
+        self.assertEqual(len(r["markets"]), 3)
+        db = sqlite3.connect(os.path.join(self.d, "hip4_paper.sqlite"))
+        cols = {x[1] for x in db.execute("PRAGMA table_info(orders)")}
+        self.assertTrue({"kept_runs", "last_run_id"} <= cols)
+        self.assertIn("markets", {x[1] for x in db.execute("PRAGMA table_info(runs)")})
+        self.assertEqual(db.execute("SELECT status FROM orders WHERE id=51").fetchone()[0], "cancelled")   # old top-up retired
+        self.assertEqual(db.execute("SELECT side, qty FROM positions WHERE outcome=91871").fetchone(), ("NO", 8))
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM runs").fetchone()[0], 2)                         # history kept
+        self.assertEqual(db.execute("SELECT value FROM state WHERE key='schema_version'").fetchone()[0], "2")
+        self.assertLessEqual(self.reserved_all(r), 30 - 8 * 0.54237 + 1e-9)
+        # and it settles at expiry like before
+        exp = mc.market_spec(o)["expiry"]
+        f.now = exp + 600
+        f.candle_rows["xyz:XYZ100", "1m"] = [dict(t=int(exp * 1000), o="27800", c="27801")]   # below strike: NO wins
+        r = pm.run(self.d, cfg, feed=f, now=exp + 600, log=lambda *a: None)
+        self.assertIsNone(db.execute("SELECT * FROM positions WHERE outcome=91871").fetchone())
+        self.assertEqual(db.execute("SELECT yes_settle, qty FROM settlements").fetchone(), (0.0, 8))
+
+    def reserved_all(self, r):
+        return sum(mc.buy_notional(q, None, q["qty"]) for q in r["quotes"] if q["outcome"] != 91871)
 
 
 if __name__ == "__main__":

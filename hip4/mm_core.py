@@ -22,10 +22,18 @@ except Exception:  # pragma: no cover - zoneinfo/tzdata missing
 # ---------------------------------------------------------------- config
 DEFAULT_CONFIG = {
     "capital_usd": 30.0,
-    "min_order_usd": 10.0,          # HIP-4 minimum order notional; sizes are whole shares
-    "max_resting_orders": 2,
-    "max_exposure_usd": 20.0,       # cost basis + new order notional, per market
-    "max_markets": 1,               # one market at a time to start
+    # Order minimums (checked 2026-12-29 from historicalOrders of 70 active outcome traders on the public
+    # info API): buys are accepted from $1 notional; sells of held shares were accepted far below $1
+    # (e.g. 1 share at 14.4c). The sell rule is INFERRED from order history, not documented.
+    "min_order_usd": 1.0,           # minimum notional for any buying order (opening quotes, top-ups); whole shares
+    "sell_min_usd": 0.0,            # minimum notional for a closing sell of held shares (0 = any whole-share size)
+    "open_target_usd": 3.0,         # opening quotes aim at this notional each (falls back to the minimum when cash is short)
+    "max_resting_orders": 2,        # per market
+    "max_exposure_usd": 10.0,       # cost basis + new buying order notional, per market
+    "max_total_exposure_usd": 30.0, # cost basis of every position + every resting buying order, all markets
+    "max_markets": 3,               # markets worked at once (held markets count; a held market is always worked)
+    "max_new_market_evals": 12,     # how many not-held markets get a model evaluation per run
+    "requote_tolerance": 0.005,     # keep a resting paper order if the new desired price is within 0.5c (same side and purpose)
     "crypto_priority": ["SOL", "ETH", "BTC"],
     "crypto_max_hours": 36.0,       # a crypto binaryPrice counts as "daily" if it expires within this
     "include_stocks": True,         # single-price stock/index binaries on xyz perps
@@ -53,20 +61,17 @@ DEFAULT_CONFIG = {
     "settle_fee": "taker",          # settlement pays the taker rate on the payout
     "fee_mult_override": None,      # None = max(1, 2 x deployerFeeScale) from live outcomeMeta
     "fill_size_frac": 0.5,          # a print through our price fills at most half its size
-    "stale_sec": 120,               # books / mark older than 2 min => cancel all quotes this run
+    "stale_sec": 120,               # books / mark older than 2 min => no quotes in that market this run
     "settle_delay_sec": 120,        # wait this long after expiry before settling
-    "allow_topup": True,            # see README: a partial fill below the $10 min may be topped up to a lot
     # bad-book guard (bug fix 2026-12-29): a book with a missing side, a best bid <= 1c, a best ask >= 99c
     # or a spread above 30c is not a market. Never opened; a held market with a bad book gets reduce quotes only.
     "book_min_bid": 0.01,
     "book_max_ask": 0.99,
     "book_max_spread": 0.30,
-    # stuck-position rescue (bug fix 2026-12-29): a position whose whole reduce is under the minimum may be
-    # topped up past max_exposure_usd, up to this, only when that top-up is what makes it closable
-    "topup_max_exposure_usd": 25.0,
-    # opening quotes aim at this notional (falls back to the minimum when cash is short) so an adverse move
-    # of a few cents after a full fill still leaves a closable (>= min_order_usd) reduce
-    "open_target_usd": 11.0,
+    # top-up to unstick a position whose whole closing sell is under sell_min_usd. Off by default since
+    # 2026-12-29: with sell_min_usd = 0 nothing gets stuck. Turn on (with a sell_min_usd > 0) to use it.
+    "allow_topup": False,
+    "topup_max_exposure_usd": 12.0,
 }
 
 SKIP_TYPES_PREFIX = ("template:sports", "template:priceTouch", "template:scalarPrice",
@@ -245,7 +250,7 @@ def quote_prices(fair: float, w: float, best_bid: float | None, best_ask: float 
 
 
 def shares_for(px_side: float, cfg: dict = DEFAULT_CONFIG, usd: float | None = None) -> int:
-    """Whole shares for the minimum order (or `usd` notional, never below the minimum) at this side's price."""
+    """Whole shares for a BUYING order of `usd` notional (never below min_order_usd) at this side's price."""
     usd = max(cfg["min_order_usd"], usd if usd is not None else cfg["min_order_usd"])
     return int(math.ceil(usd / px_side - 1e-9))
 
@@ -453,11 +458,13 @@ def desired_orders(spec: dict, pos: dict, fair: float, w: float, book: dict, cas
                    cfg: dict = DEFAULT_CONFIG, book_ok: bool = True) -> tuple[list[dict], list[str]]:
     """Orders we want resting for this market. Returns (orders, notes).
 
-    Flat: a YES bid and a YES ask (= NO bid), each sized to open_target_usd (or the $10 minimum when
-    cash is short). Never on a bad book (book_ok=False).
-    Holding: only the reducing side for the whole position. If that is below the $10 minimum and
-    allow_topup (and the book is good), a same-side order that makes the position closable: within
-    max_exposure_usd normally, up to topup_max_exposure_usd when only that rescues a stuck position."""
+    `cash` is the buying budget for this market (paper cash and the total cap, less what other markets reserve).
+    Flat: a YES bid and a YES ask (= NO bid), each sized to open_target_usd (or the min_order_usd buy minimum
+    when the budget is short), each within max_exposure_usd. Never on a bad book (book_ok=False).
+    Holding: only the reducing side, a closing sell of the whole position, at any size >= sell_min_usd
+    (default 0). Only if it is below sell_min_usd and allow_topup is on (and the book is good): a same-side
+    buying order that makes the position closable, within max_exposure_usd, or up to topup_max_exposure_usd
+    when only that rescues a stuck position."""
     notes = []
     if book_ok:
         bid, ask = quote_prices(fair, w, book.get("bid"), book.get("ask"), cfg)
@@ -490,23 +497,26 @@ def desired_orders(spec: dict, pos: dict, fair: float, w: float, book: dict, cas
     else:
         red_side = "ask" if pos["side"] == "YES" else "bid"
         red_px = ask if red_side == "ask" else bid
+        sell_min = cfg.get("sell_min_usd", cfg["min_order_usd"]) or 0.0
         if red_px is None:
             notes.append("reducing quote would cross the book")
         else:
             sell_px = red_px if pos["side"] == "YES" else 1 - red_px
-            if pos["qty"] * sell_px >= cfg["min_order_usd"] - 1e-9:
+            if pos["qty"] * sell_px >= sell_min - 1e-9:
                 out.append(dict(side=red_side, px=red_px, qty=pos["qty"], purpose="reduce"))
             else:
-                notes.append(f"reducing order ${pos['qty']*sell_px:.2f} below ${cfg['min_order_usd']:g} minimum")
+                notes.append(f"closing sell ${pos['qty']*sell_px:.2f} below ${sell_min:g} sell minimum")
                 add_side = "bid" if pos["side"] == "YES" else "ask"
                 add_px = bid if add_side == "bid" else ask
-                if not book_ok:
+                if not cfg.get("allow_topup"):
+                    notes.append("top-up off; holding")
+                elif not book_ok:
                     notes.append("bad book: no top-up; holding")
-                elif cfg.get("allow_topup") and add_px is not None:
+                elif add_px is not None:
                     px_side = add_px if add_side == "bid" else 1 - add_px
-                    # enough shares for a valid order AND for the whole position to reduce at our reduce price
+                    # a valid buying order AND enough shares for the whole position to sell for >= sell_min
                     q = max(shares_for(px_side, cfg),
-                            int(math.ceil(cfg["min_order_usd"] / sell_px - 1e-9)) - pos["qty"])
+                            int(math.ceil(sell_min / sell_px - 1e-9)) - pos["qty"])
                     after = exposure(pos) + q * px_side
                     cap = cfg["max_exposure_usd"]
                     rescue_cap = max(cap, cfg.get("topup_max_exposure_usd") or cap)
@@ -521,3 +531,72 @@ def desired_orders(spec: dict, pos: dict, fair: float, w: float, book: dict, cas
                     else:
                         notes.append(f"top-up would take exposure to ${after:.2f}, over the ${rescue_cap:g} rescue cap; holding")
     return out[: cfg["max_resting_orders"]], notes
+
+
+# ---------------------------------------------------------------- resting quotes across runs
+def buy_notional(order: dict, pos: dict | None, qty: int | None = None) -> float:
+    """Cash an order would spend if it filled: 0 for a closing sell of held shares."""
+    q = order.get("remaining", order.get("qty")) if qty is None else qty
+    held = (pos or {}).get("side") if (pos or {}).get("qty") else None
+    if order["side"] == "bid":
+        return 0.0 if held == "NO" else q * order["px"]
+    return 0.0 if held == "YES" else q * (1 - order["px"])
+
+
+def reconcile(existing: list[dict], desired: list[dict], cfg: dict = DEFAULT_CONFIG) -> tuple[list, list, list]:
+    """Match this run's desired orders against the paper orders still resting in the market.
+
+    An existing order is KEPT (same id, original placement time, its remaining size) when its side and purpose
+    are unchanged and its price is within requote_tolerance of the desired price. A closing ('reduce') order is
+    kept only while its remaining size equals the whole position; an opening / top-up order only while its
+    remaining size is not more than one share above what we would post now. Everything else is cancelled and
+    the unmatched desired orders are placed fresh.
+
+    existing: dict(id, side, px, remaining, purpose); desired: dict(side, px, qty, purpose).
+    Returns (keep: list of (existing, desired), cancel: list of existing, place: list of desired)."""
+    tol = cfg.get("requote_tolerance", 0.0) or 0.0
+    left = [e for e in existing if e.get("remaining", 0) > 0]
+    keep, place = [], []
+    for d in desired:
+        match = None
+        for e in left:
+            if e["side"] != d["side"] or (e.get("purpose") or "open") != d["purpose"]:
+                continue
+            if abs(e["px"] - d["px"]) > tol + 1e-9:
+                continue
+            if d["purpose"] == "reduce" and e["remaining"] != d["qty"]:
+                continue
+            if d["purpose"] != "reduce" and e["remaining"] > d["qty"] + 1:
+                continue
+            match = e
+            break
+        if match:
+            left.remove(match)
+            keep.append((match, d))
+        else:
+            place.append(d)
+    cancel = left + [e for e in existing if e.get("remaining", 0) <= 0 and e not in left]
+    return keep, cancel, place
+
+
+def fresh_trades(trades: list[dict], seen: list | None) -> list[dict]:
+    """Drop prints already counted by an earlier run. seen = [last trade time ms, [tids at that time]]."""
+    if not seen:
+        return list(trades)
+    lt, tids = int(seen[0]), {str(t) for t in (seen[1] or [])}
+    return [t for t in trades if int(t["time"]) > lt or (int(t["time"]) == lt and str(t.get("tid")) not in tids)]
+
+
+def update_seen(trades: list[dict], seen: list | None) -> list | None:
+    """New [last time, tids at that time] after looking at `trades` (keeps the old mark if nothing newer)."""
+    if not trades:
+        return seen
+    mt = max(int(t["time"]) for t in trades)
+    tids = sorted({str(t.get("tid")) for t in trades if int(t["time"]) == mt})
+    if seen:
+        lt = int(seen[0])
+        if mt < lt:
+            return seen
+        if mt == lt:
+            tids = sorted(set(tids) | {str(t) for t in (seen[1] or [])})
+    return [mt, tids]

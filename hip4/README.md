@@ -6,14 +6,14 @@ no keys, no wallet, no signing, no real orders, no posts. Every quote and fill i
 
 It follows the rules from the research study (28 Dec 2026): no riskless arbitrage exists on HIP-4
 (YES and NO share one merged book), so the only plausible strategy is quoting price-threshold
-markets around a model fair value. With $30 the expected result is cents, so this exists to
+markets around a model fair value. With $30 spread over up to 3 markets in $3 quotes the expected result is cents, so this exists to
 measure, on paper, whether quoting survives adverse selection.
 
 ## Files
 
 | File | What it is |
 |---|---|
-| `mm_core.py` | Pure logic and the config (`DEFAULT_CONFIG`): fair value, quote width, selection, fill rule, expiry cutoffs, inventory, settlement, drawdown |
+| `mm_core.py` | Pure logic and the config (`DEFAULT_CONFIG`): fair value, quote width, selection, fill rule, quote persistence (`reconcile`), expiry cutoffs, inventory, settlement, drawdown |
 | `paper_mm.py` | One run: reads live data, checks fills, settles, re-quotes, writes the ledger and reports |
 | `data_branch.sh` | Restore / save the `hip4-data` orphan branch (one parentless snapshot commit per run) |
 | `tests/test_hip4_mm.py` | Offline tests with fake data |
@@ -21,14 +21,21 @@ measure, on paper, whether quoting survives adverse selection.
 
 ## Rules (all in `DEFAULT_CONFIG`, override with `--config my.json`)
 
-- **Capital** $30 paper. Orders are whole shares and never below the $10 minimum (`min_order_usd`). Opening quotes
-  aim at $11 each (`open_target_usd`, `ceil(11 / price)` shares) so a full fill still reduces for >= $10 after a
-  few cents of adverse move; when cash cannot cover two $11 quotes they fall back to $10. At most 2 resting
-  orders, $20 max exposure per market (cost basis + new order, `max_exposure_usd`), one market at a time.
+- **Capital** $30 paper, up to 3 markets at once (`max_markets`), one bot state per market. Opening quotes aim at
+  $3 each (`open_target_usd`, `ceil(3 / price)` whole shares; down to the $1 buy minimum when the budget is short).
+  At most 2 resting orders per market, $10 cap per market (cost basis + new buying order, `max_exposure_usd`) and
+  $30 across all markets (cost basis of every position + every resting buying order, `max_total_exposure_usd`, and
+  never more than paper cash). Markets are filled in ranking order, so a squeezed budget shrinks the last one.
+- **Order minimums** (`min_order_usd` = 1 for buys, `sell_min_usd` = 0 for closing sells): checked 29 Dec 2026 from
+  `historicalOrders` of 70 active outcome traders on the public info API. Buy orders on outcome coins were accepted
+  from $1 notional (thousands of $1-2 buys, about 1,570 filled; no buys under $1 of any status). Sells of held
+  shares were accepted far below $1 (e.g. 1 share at 14.4c). **The $0 sell minimum is inferred from that order
+  history, not documented by Hyperliquid**; set `sell_min_usd` in a config file if that changes.
 - **Markets:** daily crypto price binaries (protocol "Recurring" SOL, then ETH, then BTC; deployer crypto binaries
   that expire within 36h come after the Recurring one of the same coin), then single-price stock/index binaries on
   `xyz:` perps by volume. Mid 12-88c, at least 6h to expiry, at least $500 24h volume (YES + NO coin).
   Skipped: touch, averaged-price (VWAP / `fox` venue), sports, range/scalar, external-feed, Fed and fallback legs.
+  Held markets are worked first (and always, even past `max_markets`), then the top-ranked others.
   A market we already hold is kept until it is flat or settled.
 - **Bad-book guard:** a book with a missing side, best bid <= 1c (`book_min_bid`), best ask >= 99c (`book_max_ask`)
   or a spread above 30c (`book_max_spread`) is never chosen (skip reasons `empty/one-sided book` and
@@ -41,41 +48,43 @@ measure, on paper, whether quoting survives adverse selection.
   sigma = 50% 7-day realized (1h candles, flat hours dropped) + 50% book-implied (solved from the mid of the busiest
   same-underlying market). Stocks: sigma >= 1.3 x realized. Skip the market if |fair - mid| > 5c.
 - **Quotes:** half-width = max(1.5c, 0.4 x book spread, half the model band (sigma x0.75 to x1.5)). Bid = fair - w,
-  ask = fair + w, never crossing the book and never more than 0.1c better than the best price. Re-quoted every run.
-- **After a fill:** only the reducing side, for the whole position, posted in the same run that sees the fill.
-  A position whose whole reduce is below the $10 minimum cannot be closed by a <$10 order, so (with `allow_topup`)
-  one same-side order (at least $10, and enough shares that the whole position then reduces for >= $10) makes it
-  closable. It normally fits inside the $20 cap; only when that is what stands in the way, the top-up may take the
-  market to $25 (`topup_max_exposure_usd`; set it to 20 to turn the rescue off). Never past paper cash (so never past
-  the $30 total), and never on a bad book. On 29 Dec 2026 02:23 UTC partial fills left 19 NO @ 54.3c on #91871
-  (worth $9.1-9.9), which the $20 cap kept stuck for hours; that case is a regression test.
-- **Minimum for reducing orders:** Hyperliquid's docs do not say a reduce-only or position-closing order below the
-  minimum is allowed for outcomes, so the bot assumes it is not. Checked 29 Dec 2026:
-  [HIP-4: Outcome markets](https://hyperliquid.gitbook.io/hyperliquid-docs/hyperliquid-improvement-proposals-hips/hip-4-outcome-markets)
-  (no order-size rule), [Asset IDs](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/asset-ids)
-  (outcomes "share most implementation details with spot") and
-  [Error responses](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/error-responses)
-  (`MinTradeSpotNtl`: "Order must have minimum value of 10 {quote_token}", no reduce-only exemption).
+  ask = fair + w, never crossing the book and never more than 0.1c better than the best price.
+- **Resting quotes persist across runs:** each run works out the quotes it wants, then keeps a paper order already
+  resting if its side and purpose are unchanged and its price is within 0.5c (`requote_tolerance`) of the new
+  price. A kept order keeps its id, its original placement time and its remaining size (a partly filled closing
+  order keeps resting for the rest). A closing order is kept only while its remaining size equals the whole position,
+  an opening order only while it is at most one share bigger than what we would post now. Everything else is
+  cancelled and re-placed.
+- **After a fill:** only the reducing side, a closing sell of the whole position at any size (the $0 sell minimum),
+  posted in the same run that sees the fill. Nothing gets stuck under a minimum any more, so the old top-up rescue
+  (`allow_topup`, `topup_max_exposure_usd`) is off by default and only matters with a `sell_min_usd` above 0.
+  History: on 29 Dec 2026 02:23 UTC partial fills left 19 NO @ 54.3c on #91871 under the then-assumed $10
+  minimum; with the old $10 rules (kept as regression tests) a top-up unstuck it, with the new rules it just sells.
 - **Expiry:** stop quoting 60 min before daily expiry, 2h before multi-day stock markets, and before the 16:00
   New York close on the expiry day. Inventory left then is held to settlement.
 - **Drawdown:** equity $6 (20%) below its peak pauses quoting for 24h (inventory still settles).
 - **Fees:** opening free; reducing pays 0.04% maker, settlement pays 0.07% on the payout; times
   `max(1, 2 x deployerFeeScale)` read from live `outcomeMeta` (protocol daily markets 1x, deployer markets 2x).
-- **Paper fills:** a quote placed at run N fills at run N+1 only on a public `recentTrades` print that happened
-  after it was placed and went **through** its price (strictly below our bid / above our ask). A touch never fills.
-  Each print fills at most half its size, rounded down to whole shares, at our price.
+- **Paper fills:** a resting quote fills only on a public `recentTrades` print that happened after the quote was
+  first placed and went **through** its price (strictly below our bid / above our ask). A touch never fills.
+  Each print fills at most half its size, rounded down to whole shares, at our price. The last print time and
+  trade ids seen per coin are kept in the ledger (`state.trades_seen`), so no print is counted twice.
 - **Settlement:** after expiry, from the HL perp 1m candle that opens at the expiry minute (proxy for the
   06:00 UTC mark of daily markets and the 90s trade price of deployer markets). YES pays 1 if price >= strike.
-- **Stale guard:** if the market's book is older than 2 minutes, or the perp mark is missing, all quotes are
-  cancelled for that run (status `STALE`).
+- **Stale guard:** if a market's book is older than 2 minutes, or its perp mark is missing, that market's quotes
+  are cancelled for the run; the run is `STALE` when no market could be worked.
 
 ## Output (branch `hip4-data`)
 
-- `hip4_paper.sqlite`: `runs`, `orders`, `fills`, `positions`, `settlements`, `marks`, `skips`, `markets`, `state`
+- `hip4_paper.sqlite`: `runs`, `run_markets` (one row per market worked per run), `orders` (`kept_runs` counts the
+  runs an order was kept), `fills`, `positions`, `settlements`, `marks`, `skips`, `markets`, `state`. Older ledgers
+  are migrated in place on open (new columns added, nothing reset; `state.schema_version` = 2).
 - `events.jsonl`: one line per quote, fill, settlement, cancel, pause, run summary and error
-- `reports/latest.md`: the last run (market, model, quotes, inventory, equity, PnL, why markets were skipped)
+- `reports/latest.md`: the last run: a per-market table (state, fair, book, quotes new/kept, position, cost basis,
+  buying cash reserved), the model per market, inventory, equity, PnL, why markets were skipped
 - `reports/YYYY-MM-DD.md`: day summary (runs, quotes, fills, fees, PnL, equity, "what we'd have earned"),
-  trades, and one row per run
+  trades, and one row per run (a run with several markets lists them in the Market / Fair / Quote / Book cells in
+  the same order, joined by " / "; `runs.market` is the first market, `runs.market_name` lists all of them)
 
 ## Run
 
@@ -91,12 +100,11 @@ GitHub: Actions -> **HIP-4 paper market-maker** -> Run workflow, or
 
 - `recentTrades` returns only the latest prints. If more trades happened since our quote than it returns,
   older ones are missed (logged as `trade_window_truncated`), which can only under-count fills.
-- Paper fills ignore queue position and assume our quote rested for the whole ~10 minutes; a real bot
+- Paper fills ignore queue position and assume a quote rested between runs; a real bot
   re-quotes in seconds and faces faster adverse selection.
 - Settlement uses the 1m candle open (a trade price), not the exact interpolated mark or 90s window.
-- Whether a <$10 reducing order is allowed on HIP-4 is not documented; the top-up rule assumes it is not.
-  Some third-party integrators (not Hyperliquid's docs) report the outcome minimum has dropped to $1 on mainnet;
-  if Hyperliquid documents that, set `min_order_usd` (and `open_target_usd`) in a config file.
-- Quotes are cancelled and re-placed every run, so a partially filled reduce order leaves a remainder that may be
-  under $10 and needs a top-up again. A real resting order would keep its remainder on the book.
+- The $1 buy minimum and the missing sell minimum come from other traders' order history (29 Dec 2026), not from
+  Hyperliquid's docs, which give no outcome order-size rule.
+- A kept paper order is assumed to keep resting for as long as the bot keeps it; fills still need a print through
+  our price, so queue position is ignored either way.
 - Outcome markets also have an unpublished "Excluded Persons" list in the Hyperliquid terms. Paper only.

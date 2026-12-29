@@ -11,8 +11,9 @@ Every quote and fill is pretend. Not financial advice.
 
 ## What it does
 
-- $30 pretend capital, $10 minimum orders in whole shares, at most 2 resting orders, $20 max exposure per market,
-  one market at a time.
+- $30 pretend capital over up to 3 markets at once: opening quotes of about $3 each (whole shares, $1 buy minimum),
+  at most 2 resting orders and $10 per market, $30 in total. Closing sells of held shares can be any size (inferred
+  from order history, a config flag). Resting quotes persist across runs while their price stays within 0.5c.
 - Picks daily crypto price binaries first (SOL, then ETH, then BTC), then single-price stock/index binaries on
   Hyperliquid `xyz:` perps. Mid 12-88c, at least 6h to expiry, at least $500 24h volume. Skips touch, averaged-price,
   sports and range markets.
@@ -20,8 +21,8 @@ Every quote and fill is pretend. Not financial advice.
   (stocks at least 1.3x realized). Skips a market if the model and the book mid differ by more than 5c.
 - Quotes fair ± max(1.5c, 0.4 x book spread, half the model band), never crossing the book. After a fill, quotes only
   the reducing side. Stops quoting 60 min before daily expiry, 2h before multi-day stock markets, and before the US
-  close on the last day. Pauses 24h after a $6 (20%) drawdown. Cancels everything if data is older than 2 minutes.
-- Paper fills are conservative: a quote fills only when a later public trade goes through its price, for at most
+  close on the last day. Pauses 24h after a $6 (20%) drawdown. Cancels a market's quotes if its data is older than 2 minutes.
+- Paper fills are conservative: a quote fills only when a public trade after its placement goes through its price (each trade counted once), for at most
   half that trade's size. Positions settle at expiry from the perp price.
 
 Full rules, output format and caveats: **[hip4/README.md](hip4/README.md)**. All parameters are in
@@ -48,5 +49,5 @@ Or: Actions -> **HIP-4 paper market-maker** -> Run workflow (branch `main`).
 ## Caveats
 
 The research behind this found no riskless arbitrage on HIP-4 and expects cents, not dollars, from quoting with $30.
-Paper fills ignore queue position and assume each quote rested for ~10 minutes; a real bot faces faster adverse
+Paper fills ignore queue position and assume each quote rested between runs; a real bot faces faster adverse
 selection. Hyperliquid's terms also have an unpublished "Excluded Persons" list for outcome markets. Paper only.
