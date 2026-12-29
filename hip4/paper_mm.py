@@ -216,7 +216,7 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
     events = []
 
     def ev(kind, **kw):
-        events.append(dict(ts=round(now, 3), kind=kind, **kw))
+        events.append(dict(ts=round(clock(), 3), kind=kind, **kw))
 
     if L.get("cash") is None:
         L.put("cash", cfg["capital_usd"]); L.put("peak_equity", cfg["capital_usd"]); L.put("pause_until", 0)
@@ -353,7 +353,7 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
         resting.setdefault(r[1], []).append(dict(id=r[0], outcome=r[1], side=r[2], px=r[3], remaining=r[4], purpose=r[5], placed_ms=r[6]))
     worked = {}      # oid -> per-market record (in working order); markets not here get every resting order cancelled
     stale = []
-    tripwire = Tripwire(L, cfg, now, ev)
+    tripwire = Tripwire(L, cfg, clock, ev)
     headline_blocks = set()
 
     def skip(oid, why, key=None):

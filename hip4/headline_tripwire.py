@@ -30,12 +30,13 @@ def google_news(ticker, name):
     return "https://news.google.com/rss/search?" + urlencode(dict(q=query, hl="en-US", gl="US", ceid="US:en"))
 
 
-def fetch_rss(url, now):
+def fetch_rss(url, clock):
     req = urllib.request.Request(url, headers={"User-Agent": "HIP4-Paper/1.0"})
     with urllib.request.urlopen(req, timeout=TIMEOUT) as response:
         channel = ET.fromstring(response.read(2_000_000)).find("channel")
     if channel is None:
         raise ValueError("not RSS")
+    now = clock()
     items = []
     for item in channel.findall("item"):
         title = " ".join(item.findtext("title", "").split())[:500]
@@ -93,8 +94,8 @@ def classify(key, ticker, name, title):
 class Tripwire:
     """Share feeds, decisions and the call budget across all strikes of an underlying."""
 
-    def __init__(self, ledger, cfg, now, ev):
-        self.ledger, self.cfg, self.now, self.ev = ledger, cfg, now, ev
+    def __init__(self, ledger, cfg, clock, ev):
+        self.ledger, self.cfg, self.clock, self.ev = ledger, cfg, clock, ev
         self.key = os.environ.get("GEMINI_API_KEY", "").strip() if cfg["headline_tripwire_enabled"] else ""
         self.calls = 0
         self.failed = False
@@ -109,7 +110,7 @@ class Tripwire:
     def items(self, source, url, underlying):
         if url not in self.feeds:
             try:
-                self.feeds[url] = fetch_rss(url, self.now)
+                self.feeds[url] = fetch_rss(url, self.clock)
             except Exception as exc:
                 self.error(source, underlying, exc)
                 self.feeds[url] = []
@@ -123,7 +124,7 @@ class Tripwire:
             try:
                 state_key = "headline_pause:" + underlying
                 prior = self.ledger.get(state_key)
-                if prior and prior["until"] > self.now:
+                if prior and prior["until"] > self.clock():
                     pause = prior
                 signal = self.scan(underlying)
                 if signal:
@@ -132,7 +133,8 @@ class Tripwire:
             except Exception as exc:
                 self.error("tripwire", underlying, exc)
             self.checked[underlying] = pause
-        return self.checked[underlying]
+        pause = self.checked[underlying]
+        return pause if pause and pause["until"] > self.clock() else None
 
     def scan(self, underlying):
         ticker = mr.ticker_of(underlying)
@@ -149,13 +151,14 @@ class Tripwire:
         # Reserve a share for later markets rather than letting the first busy feed use every call.
         slots = max(1, self.cfg["max_markets"] - len(self.checked))
         quota = math.ceil((self.cfg["headline_max_calls"] - self.calls) / slots)
-        for _, link, title in sorted(items, reverse=True):
+        for published, link, title in sorted(items, reverse=True):
             if quota <= 0:
                 break
-            if not match.search(title):
+            now = self.clock()
+            if now - published > 3600 or not match.search(title):
                 continue
             inserted = self.ledger.db.execute("INSERT OR IGNORE INTO headline_seen VALUES (?,?,?)",
-                                              (link, self.now, title))
+                                              (link, now, title))
             if not inserted.rowcount:
                 continue
             self.calls += 1
@@ -168,5 +171,5 @@ class Tripwire:
                 break
             if result["market_moving"] and result["confidence"] >= self.cfg["headline_min_confidence"]:
                 minutes = self.cfg["headline_pause_min"]
-                return dict(result, headline=title, link=link, minutes=minutes, until=self.now + minutes * 60)
+                return dict(result, headline=title, link=link, minutes=minutes, until=self.clock() + minutes * 60)
         return None

@@ -90,6 +90,21 @@ class HeadlineTripwire(unittest.TestCase):
         self.assertEqual(self.run_at(600)["fills"], 0)
         self.assertEqual(self.rows("SELECT DISTINCT placed_ms FROM orders WHERE run_id=1"), [((T0 + 10)*1000,)])
 
+    def test_freshness_at_feed_read_and_full_pause_from_verdict(self):
+        self.google = rss((TITLE, LINK, T0 + 2))
+
+        def clock():
+            return T0 + (12 if self.gemini else 4 if self.feeds else 0)
+
+        with patch.object(pm.time, "time", side_effect=clock):
+            result = pm.run(self.path, self.cfg, feed=self.feed, log=lambda *_: None)
+        self.assertFalse(result["quotes"])
+        event, = self.events("headline_pause")
+        self.assertEqual(event["ts"], T0 + 12)
+        self.assertEqual(event["until"], "2026-12-28T23:00:12+00:00")
+        self.assertFalse(self.run_at(3601)["quotes"])
+        self.assertEqual(len(self.run_at(3612)["quotes"]), 2)
+
     def test_flag_pulls_openings_persists_and_expires(self):
         self.google = rss()
         self.assertEqual(len(self.run_at()["quotes"]), 2)
