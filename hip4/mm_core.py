@@ -56,6 +56,17 @@ DEFAULT_CONFIG = {
     "stale_sec": 120,               # books / mark older than 2 min => cancel all quotes this run
     "settle_delay_sec": 120,        # wait this long after expiry before settling
     "allow_topup": True,            # see README: a partial fill below the $10 min may be topped up to a lot
+    # bad-book guard (bug fix 2026-12-29): a book with a missing side, a best bid <= 1c, a best ask >= 99c
+    # or a spread above 30c is not a market. Never opened; a held market with a bad book gets reduce quotes only.
+    "book_min_bid": 0.01,
+    "book_max_ask": 0.99,
+    "book_max_spread": 0.30,
+    # stuck-position rescue (bug fix 2026-12-29): a position whose whole reduce is under the minimum may be
+    # topped up past max_exposure_usd, up to this, only when that top-up is what makes it closable
+    "topup_max_exposure_usd": 25.0,
+    # opening quotes aim at this notional (falls back to the minimum when cash is short) so an adverse move
+    # of a few cents after a full fill still leaves a closable (>= min_order_usd) reduce
+    "open_target_usd": 11.0,
 }
 
 SKIP_TYPES_PREFIX = ("template:sports", "template:priceTouch", "template:scalarPrice",
@@ -210,17 +221,21 @@ def _ceil_tick(x, t):
 
 
 def quote_prices(fair: float, w: float, best_bid: float | None, best_ask: float | None,
-                 cfg: dict = DEFAULT_CONFIG) -> tuple[float | None, float | None]:
-    """bid = fair - w, ask = fair + w; never cross the book, never more than max_improve inside it."""
+                 cfg: dict = DEFAULT_CONFIG, anchor: bool = True) -> tuple[float | None, float | None]:
+    """bid = fair - w, ask = fair + w; never cross the book, never more than max_improve inside it.
+
+    anchor=False (bad book) drops the max_improve rule, which would otherwise pin a quote to a
+    0.02c / 99.98c placeholder price; the no-cross rule always holds."""
     t = cfg["tick"]
     bid, ask = _floor_tick(fair - w, t), _ceil_tick(fair + w, t)
     if best_ask is not None:
         bid = min(bid, best_ask - t)          # a bid at/above the best ask would cross
     if best_bid is not None:
-        bid = min(bid, best_bid + cfg["max_improve"])
+        if anchor:
+            bid = min(bid, best_bid + cfg["max_improve"])
         ask_floor = best_bid + t
         ask = max(ask, ask_floor)             # an ask at/below the best bid would cross
-    if best_ask is not None:
+    if best_ask is not None and anchor:
         ask = max(ask, best_ask - cfg["max_improve"])
     bid = round(bid, 6) if bid is not None and t <= bid < 1 else None
     ask = round(ask, 6) if ask is not None and 0 < ask <= 1 - t else None
@@ -229,9 +244,38 @@ def quote_prices(fair: float, w: float, best_bid: float | None, best_ask: float 
     return bid, ask
 
 
-def shares_for(px_side: float, cfg: dict = DEFAULT_CONFIG) -> int:
-    """Whole shares for the minimum order at this side's price."""
-    return int(math.ceil(cfg["min_order_usd"] / px_side - 1e-9))
+def shares_for(px_side: float, cfg: dict = DEFAULT_CONFIG, usd: float | None = None) -> int:
+    """Whole shares for the minimum order (or `usd` notional, never below the minimum) at this side's price."""
+    usd = max(cfg["min_order_usd"], usd if usd is not None else cfg["min_order_usd"])
+    return int(math.ceil(usd / px_side - 1e-9))
+
+
+BAD_BOOK_EMPTY = "empty/one-sided book"
+
+
+def book_problem(book: dict | None, cfg: dict = DEFAULT_CONFIG) -> str | None:
+    """None for a usable book, otherwise a short skip reason (also the skip-count key).
+
+    A missing side, a best bid <= book_min_bid or a best ask >= book_max_ask all count as an
+    empty/one-sided book (HIP-4 shows 0.02c / 99.98c placeholder levels on an empty market)."""
+    if not book or book.get("bid") is None or book.get("ask") is None:
+        return BAD_BOOK_EMPTY
+    if book["bid"] <= cfg["book_min_bid"] + 1e-12 or book["ask"] >= cfg["book_max_ask"] - 1e-12:
+        return BAD_BOOK_EMPTY
+    if book["ask"] - book["bid"] > cfg["book_max_spread"] + 1e-12:
+        return f"spread over {cfg['book_max_spread']*100:g}c"
+    return None
+
+
+def usable_sides(book: dict | None, cfg: dict = DEFAULT_CONFIG) -> tuple[float | None, float | None]:
+    """Best bid / ask with placeholder extremes (<= book_min_bid, >= book_max_ask) treated as missing."""
+    b = (book or {}).get("bid")
+    a = (book or {}).get("ask")
+    if b is not None and b <= cfg["book_min_bid"] + 1e-12:
+        b = None
+    if a is not None and a >= cfg["book_max_ask"] - 1e-12:
+        a = None
+    return b, a
 
 
 # ---------------------------------------------------------------- expiry
@@ -394,34 +438,47 @@ def eligibility(spec: dict | None, reason: str | None, book: dict | None, vol24:
         return f"under {cfg['min_hours_to_expiry']:g}h to expiry"
     if not held and vol24 < cfg["min_vol24_usd"]:
         return f"24h volume ${vol24:,.0f} < ${cfg['min_vol24_usd']:,.0f}"
-    if not book or book.get("bid") is None or book.get("ask") is None:
-        return "one-sided or empty book"
+    if held:
+        return None          # a held market is always worked (reduce quotes); paper_mm applies the book guard
+    bad = book_problem(book, cfg)
+    if bad:
+        return bad
     mid = (book["bid"] + book["ask"]) / 2
-    if not held and not (cfg["mid_min"] <= mid <= cfg["mid_max"]):
+    if not (cfg["mid_min"] <= mid <= cfg["mid_max"]):
         return f"mid {mid*100:.1f}c outside {cfg['mid_min']*100:.0f}-{cfg['mid_max']*100:.0f}c"
     return None
 
 
 def desired_orders(spec: dict, pos: dict, fair: float, w: float, book: dict, cash: float,
-                   cfg: dict = DEFAULT_CONFIG) -> tuple[list[dict], list[str]]:
+                   cfg: dict = DEFAULT_CONFIG, book_ok: bool = True) -> tuple[list[dict], list[str]]:
     """Orders we want resting for this market. Returns (orders, notes).
 
-    Flat: a YES bid and a YES ask (= NO bid), each at the $10 minimum.
-    Holding: only the reducing side for the whole position; if that is below the $10 minimum and
-    allow_topup, a same-side minimum order to complete a closable lot (within max_exposure_usd)."""
+    Flat: a YES bid and a YES ask (= NO bid), each sized to open_target_usd (or the $10 minimum when
+    cash is short). Never on a bad book (book_ok=False).
+    Holding: only the reducing side for the whole position. If that is below the $10 minimum and
+    allow_topup (and the book is good), a same-side order that makes the position closable: within
+    max_exposure_usd normally, up to topup_max_exposure_usd when only that rescues a stuck position."""
     notes = []
-    bid, ask = quote_prices(fair, w, book.get("bid"), book.get("ask"), cfg)
+    if book_ok:
+        bid, ask = quote_prices(fair, w, book.get("bid"), book.get("ask"), cfg)
+    else:
+        bid, ask = quote_prices(fair, w, *usable_sides(book, cfg), cfg, anchor=False)
     out = []
     if pos["qty"] == 0:
-        need = 0.0
-        if bid is not None:
-            q = shares_for(bid, cfg)
-            out.append(dict(side="bid", px=bid, qty=q, purpose="open"))
-            need += q * bid
-        if ask is not None:
-            q = shares_for(1 - ask, cfg)
-            out.append(dict(side="ask", px=ask, qty=q, purpose="open"))
-            need += q * (1 - ask)
+        if not book_ok:
+            return [], ["bad book: no opening quotes"]
+        for target in (cfg.get("open_target_usd") or cfg["min_order_usd"], cfg["min_order_usd"]):
+            out, need = [], 0.0
+            if bid is not None:
+                q = shares_for(bid, cfg, target)
+                out.append(dict(side="bid", px=bid, qty=q, purpose="open"))
+                need += q * bid
+            if ask is not None:
+                q = shares_for(1 - ask, cfg, target)
+                out.append(dict(side="ask", px=ask, qty=q, purpose="open"))
+                need += q * (1 - ask)
+            if need <= cash + 1e-9:
+                break
         for o in list(out):
             notional = o["qty"] * side_price("YES" if o["side"] == "bid" else "NO", o["px"])
             if notional > cfg["max_exposure_usd"] + 1e-9:
@@ -443,11 +500,24 @@ def desired_orders(spec: dict, pos: dict, fair: float, w: float, book: dict, cas
                 notes.append(f"reducing order ${pos['qty']*sell_px:.2f} below ${cfg['min_order_usd']:g} minimum")
                 add_side = "bid" if pos["side"] == "YES" else "ask"
                 add_px = bid if add_side == "bid" else ask
-                if cfg.get("allow_topup") and add_px is not None:
+                if not book_ok:
+                    notes.append("bad book: no top-up; holding")
+                elif cfg.get("allow_topup") and add_px is not None:
                     px_side = add_px if add_side == "bid" else 1 - add_px
-                    q = shares_for(px_side, cfg)
-                    if exposure(pos) + q * px_side <= cfg["max_exposure_usd"] + 1e-9 and q * px_side <= cash + 1e-9:
+                    # enough shares for a valid order AND for the whole position to reduce at our reduce price
+                    q = max(shares_for(px_side, cfg),
+                            int(math.ceil(cfg["min_order_usd"] / sell_px - 1e-9)) - pos["qty"])
+                    after = exposure(pos) + q * px_side
+                    cap = cfg["max_exposure_usd"]
+                    rescue_cap = max(cap, cfg.get("topup_max_exposure_usd") or cap)
+                    if q * px_side > cash + 1e-9:
+                        notes.append("top-up needs more paper cash than we have; holding")
+                    elif after <= cap + 1e-9:
                         out.append(dict(side=add_side, px=add_px, qty=q, purpose="topup"))
+                    elif after <= rescue_cap + 1e-9:
+                        out.append(dict(side=add_side, px=add_px, qty=q, purpose="topup"))
+                        notes.append(f"rescue top-up: exposure ${after:.2f} over the ${cap:g} cap "
+                                     f"(allowed up to ${rescue_cap:g} to make the position closable)")
                     else:
-                        notes.append("top-up would break the exposure cap; holding")
+                        notes.append(f"top-up would take exposure to ${after:.2f}, over the ${rescue_cap:g} rescue cap; holding")
     return out[: cfg["max_resting_orders"]], notes

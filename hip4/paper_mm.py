@@ -291,10 +291,11 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
     inv_value, unreal = 0.0, 0.0
     for oid, p in positions.items():
         b = book.get(oid)
-        mid = (b["bid"] + b["ask"]) / 2 if b and b.get("bid") is not None and b.get("ask") is not None else None
+        bad = mc.book_problem(b, cfg)
+        mid = (b["bid"] + b["ask"]) / 2 if not bad else None
         mv = mc.mark_value(p, mid)
         if mv is None:
-            mv = mc.exposure(p); note.append(f"#{oid} no two-sided book; marked at cost")
+            mv = mc.exposure(p); note.append(f"#{oid} {bad}; marked at cost")
         inv_value += mv; unreal += mv - mc.exposure(p)
     equity = cash + inv_value
 
@@ -352,8 +353,8 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
             s_real = mc.realized_vol_from_closes([float(c["c"]) for c in hrs]) if hrs else None
             # book-implied sigma from the busiest two-sided same-underlying market (mid 5-95c)
             s_imp = None
-            peers = sorted([q for q in cands if cands[q][0]["underlying"] == spec["underlying"] and book.get(q)
-                            and book[q].get("bid") is not None and book[q].get("ask") is not None
+            peers = sorted([q for q in cands if cands[q][0]["underlying"] == spec["underlying"]
+                            and mc.book_problem(book.get(q), cfg) is None
                             and 0.05 <= (book[q]["bid"] + book[q]["ask"]) / 2 <= 0.95 and cands[q][0]["expiry"] > now],
                            key=lambda q: -v24(q))
             if peers:
@@ -365,30 +366,36 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
                 skip_reasons[why] = skip_reasons.get(why, 0) + 1
                 L.db.execute("INSERT INTO skips VALUES (?,?,?,?)", (run_id, now, oid, why)); continue
             fv = mc.fair_value(S, spec["strike"], sig, T, cfg)
-            mid = (b["bid"] + b["ask"]) / 2
-            spread = b["ask"] - b["bid"]
+            bad = mc.book_problem(b, cfg)   # only a held market gets here with a bad book (eligibility skips the rest)
+            two_sided = b.get("bid") is not None and b.get("ask") is not None
+            mid = (b["bid"] + b["ask"]) / 2 if two_sided else None
+            spread = b["ask"] - b["bid"] if not bad else None   # a placeholder spread would blow up the width
             w = mc.half_width(spread, fv["band"], cfg)
+            if bad:
+                skip_reasons[f"held market: {bad} (reduce only)"] = skip_reasons.get(f"held market: {bad} (reduce only)", 0) + 1
+                note.append(f"#{oid} {bad}: no opening quotes or top-ups, reduce only; we leave it once flat")
+                ev("bad_book", outcome=oid, reason=bad, book=[b.get("bid"), b.get("ask")])
             fm = mc.fee_mult(o, cfg) if o.get("name") else (L.spec(oid)[1] or 1.0)
             L.db.execute("INSERT INTO marks VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                         (run_id, now, oid, S, s_real, s_imp, sig, fv["fair"], fv["lo"], fv["hi"], b["bid"], b["ask"], mid, w, fm))
+                         (run_id, now, oid, S, s_real, s_imp, sig, fv["fair"], fv["lo"], fv["hi"], b.get("bid"), b.get("ask"), mid, w, fm))
             if abs(fv["fair"] - mid) > cfg["max_model_gap"] and not is_held:
                 why = f"model {fv['fair']*100:.1f}c vs mid {mid*100:.1f}c (gap > {cfg['max_model_gap']*100:.0f}c)"
                 skip_reasons["model vs mid gap > 5c"] = skip_reasons.get("model vs mid gap > 5c", 0) + 1
                 L.db.execute("INSERT INTO skips VALUES (?,?,?,?)", (run_id, now, oid, why)); continue
             p = positions.get(oid, mc.empty_position(oid))
-            want, notes = mc.desired_orders(spec, p, fv["fair"], w, b, cash, cfg)
+            want, notes = mc.desired_orders(spec, p, fv["fair"], w, b, cash, cfg, book_ok=bad is None)
             note += [f"#{oid} {n}" for n in notes]
             chosen = oid
             fair_info = dict(fair=fv["fair"], lo=fv["lo"], hi=fv["hi"], S=S, sigma=sig, s_real=s_real, s_imp=s_imp, w=w,
-                             bid=b["bid"], ask=b["ask"], fm=fm)
+                             bid=b.get("bid"), ask=b.get("ask"), fm=fm)
             L.remember_market(spec, fm, o.get("description", ""), now)
             for d in want:
                 L.db.execute("INSERT INTO orders(run_id, outcome, side, px, qty, remaining, purpose, placed_ms, status, fair, width, book_bid, book_ask)"
                              " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                             (run_id, oid, d["side"], d["px"], d["qty"], d["qty"], d["purpose"], now_ms, "open", fv["fair"], w, b["bid"], b["ask"]))
+                             (run_id, oid, d["side"], d["px"], d["qty"], d["qty"], d["purpose"], now_ms, "open", fv["fair"], w, b.get("bid"), b.get("ask")))
                 posted.append(d)
                 ev("quote", outcome=oid, side=d["side"], px=d["px"], qty=d["qty"], purpose=d["purpose"], fair=round(fv["fair"], 4),
-                   width=round(w, 4), book=[b["bid"], b["ask"]])
+                   width=round(w, 4), book=[b.get("bid"), b.get("ask")])
             quotes_posted = len(posted)
             if is_held or len(positions) + 1 >= cfg["max_markets"]:
                 break
@@ -407,6 +414,9 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
                  (status, chosen, mname, fair_info.get("fair"), qb, qa, fair_info.get("bid"), fair_info.get("ask"), quotes_posted,
                   nfills, p_all, cash, inv_value, equity, realized_tot, unreal, fees_tot, "; ".join(note)[:500], run_id))
     top_skips = dict(sorted(skip_reasons.items(), key=lambda kv: -kv[1])[:8])
+    for k, v in skip_reasons.items():   # always show the book-guard counts, even when outside the top 8
+        if "book" in k or "spread" in k:
+            top_skips.setdefault(k, v)
     ev("run", run_id=run_id, status=status, market=chosen, quotes=quotes_posted, fills=nfills, equity=round(equity, 4),
        cash=round(cash, 4), realized=round(realized_tot, 4), unrealized=round(unreal, 4), fees=round(fees_tot, 6), skips=top_skips)
     L.db.commit()
