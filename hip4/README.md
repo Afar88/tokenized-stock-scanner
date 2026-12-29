@@ -16,8 +16,9 @@ measure, on paper, whether quoting survives adverse selection.
 | `mm_core.py` | Pure logic and the config (`DEFAULT_CONFIG`): fair value, quote width, selection, fill rule, quote persistence (`reconcile`), expiry cutoffs, inventory, settlement, drawdown |
 | `paper_mm.py` | One run: reads live data, checks fills, settles, re-quotes, writes the ledger and reports |
 | `data_branch.sh` | Restore / save the `hip4-data` orphan branch (one parentless snapshot commit per run) |
+| `market_rules.py` | Market-type trading rules: US hours + NYSE calendar, earnings blackout, macro-release table, shock breaker |
 | `grading.py` | Self-grading (markouts, calibration) and gated, bounded auto-tuning; the "Self-grading" report section |
-| `tests/test_hip4_mm.py`, `tests/test_grading.py` | Offline tests with fake data |
+| `tests/test_hip4_mm.py`, `tests/test_grading.py`, `tests/test_market_rules.py` | Offline tests with fake data |
 | `../.github/workflows/hip4-paper.yml` | `workflow_dispatch` only; an outside cron-job.org timer calls it every ~10 minutes |
 
 ## Rules (all in `DEFAULT_CONFIG`, override with `--config my.json`)
@@ -75,6 +76,40 @@ measure, on paper, whether quoting survives adverse selection.
 - **Stale guard:** if a market's book is older than 2 minutes, or its perp mark is missing, that market's quotes
   are cancelled for the run; the run is `STALE` when no market could be worked.
 
+## Market-type trading rules (`market_rules.py`)
+
+Each rule blocks **opening quotes and top-ups only**; a held position always keeps its closing quote. A blocked flat
+market is skipped and counted under its skip reason (`US hours: ...`, `earnings: ...`, `macro: release window`,
+`shock breaker: ...`, `calendar: ...`); a blocked held market is noted as "closing quotes only". `rules_enabled`
+turns them all off; every window below is a config key.
+
+- **US hours** (stock/index markets, every `xyz:*` underlying, `us_hours_classes`): opening quotes only 09:30-16:00
+  America/New_York on NYSE trading days (built-in 2026-2027 holiday and 13:00 early-close table, DST via zoneinfo),
+  +0.5c half-width in the first 30 min after the open (`us_open_extra_width`, `us_open_extra_width_min`). A year
+  outside the table blocks (`calendar_out_of_range_blocks`).
+- **Earnings** (single stocks only; indexes, ETFs, commodities, FX and pre-IPO names are exempt): no opening quotes
+  from 48h before to 24h after the report (`earnings_pre_hours`, `earnings_post_hours`; an estimated date is widened
+  by `earnings_date_slack_days`). Dates from the keyless Robinhood earnings endpoint and CNBC quote events, the same
+  sources and window logic as the retired stock bot (`risk_rules.py` before PR #6); cached in the ledger for 12h.
+  An unknown date (both sources failed, or no upcoming report listed) blocks (`earnings_unknown_blocks`).
+- **Scheduled macro releases** (crypto and index markets, `macro_classes`): no opening quotes from 30 min before to
+  30 min after (`macro_pause_before_min` / `_after_min`) each release in the dated table (`macro_event_kinds`):
+  FOMC decisions and FOMC minutes at 14:00 ET; CPI, NFP, PPI, PCE (Personal Income and Outlays), GDP advance and
+  Retail Sales at 08:30 ET. Single stocks are covered by US hours and earnings. No live fetch at run time. Sources
+  (fetched 2026-12-29):
+  - FOMC: https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm (2027 minutes dates are decision + 21 days,
+    per that page's "released three weeks after the date of the policy decision")
+  - CPI: https://www.bls.gov/schedule/news_release/cpi.htm
+  - NFP (Employment Situation): https://www.bls.gov/schedule/news_release/empsit.htm
+  - PPI: https://www.bls.gov/schedule/news_release/ppi.htm
+  - PCE and GDP advance: https://www.bea.gov/news/schedule/next-year
+  - Retail Sales: https://www.census.gov/retail/release_schedule.html
+  - NYSE holidays / early closes: https://www.nyse.com/markets/hours-calendars
+- **Shock breaker** (every market): if the underlying perp moved more than 1.0% (crypto) / 0.6% (stock/index)
+  within the last 10 min of 1m candles (high/low vs the first open), or the outcome book's spread is more than 2x the
+  median of our snapshots of it over the last 2h (at least 3), opening quotes on that market stop for 30 min
+  (`shock_*` keys). Logged as a `shock_breaker` event; active pauses are listed on the report's "Trading rules" line.
+
 ## Self-grading and auto-tuning (`grading.py`)
 
 Runs at the end of every run (an error there is logged as `grading_error` and never stops the run).
@@ -130,6 +165,8 @@ GitHub: Actions -> **HIP-4 paper market-maker** -> Run workflow, or
   Hyperliquid's docs, which give no outcome order-size rule.
 - A kept paper order is assumed to keep resting for as long as the bot keeps it; fills still need a print through
   our price, so queue position is ignored either way.
+- The macro and NYSE tables end with 2027; update `market_rules.py` before then (outside them, the rules block).
+  The earnings sources are unofficial keyless endpoints; non-US tickers usually come back unknown and stay blocked.
 - Self-grading: several fills from one print are graded separately (correlated); snapshots are only every ~10 min,
   so a +10 min markout can be up to 5 min off target; the candle fallback is a trade price, not a mid.
 - Outcome markets also have an unpublished "Excluded Persons" list in the Hyperliquid terms. Paper only.
