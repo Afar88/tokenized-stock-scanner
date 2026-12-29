@@ -39,7 +39,8 @@ tmp="$(mktemp "$OUT_DIR/.secrets.XXXXXX")" || { log "WARNING: cannot write in $O
 errf="$(mktemp)" || errf="$tmp.err"
 trap 'rm -f "$tmp" "$errf"' EXIT
 
-AWS="${AWS_BIN:-$(command -v aws || true)}"
+# AWS_BIN overrides the lookup (tests; set but empty = behave as if no CLI is installed)
+AWS="${AWS_BIN-$(command -v aws || true)}"
 [[ -n "$AWS" ]] || log "WARNING: aws CLI not found (run hip4/deploy/install.sh); keeping previous values if any"
 
 found=0
