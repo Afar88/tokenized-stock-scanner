@@ -108,8 +108,9 @@ def classify(key, tickers, title):
 class Tripwire:
     """Share feeds, decisions and the call budget across all strikes of an underlying."""
 
-    def __init__(self, ledger, cfg, clock, ev, underlyings):
+    def __init__(self, ledger, cfg, clock, ev, underlyings, scan=True):
         self.ledger, self.cfg, self.clock, self.ev = ledger, cfg, clock, ev
+        self.scan_enabled = scan        # False: only read the pauses already saved (daemon ticks between scans)
         self.underlyings = underlyings
         self.key = os.environ.get("GEMINI_API_KEY", "").strip() if cfg["headline_tripwire_enabled"] else ""
         self.calls = 0
@@ -134,7 +135,7 @@ class Tripwire:
     def check(self, underlying):
         if not self.key:
             return None
-        if underlying not in self.checked:
+        if underlying not in self.checked and self.scan_enabled:
             try:
                 self.scan(underlying)
             except Exception as exc:

@@ -19,7 +19,10 @@ measure, on paper, whether quoting survives adverse selection.
 | `market_rules.py` | Market-type trading rules: US hours + NYSE calendar, earnings blackout, macro-release table, shock breaker |
 | `headline_tripwire.py` | Keyless RSS feeds, Gemini classification and temporary pauses on opening quotes |
 | `grading.py` | Self-grading (markouts, calibration) and gated, bounded auto-tuning; the "Self-grading" report section |
-| `tests/` | Offline tests with fake market data, RSS and Gemini responses |
+| `daemon.py` | Nonstop mode for a server: websocket feed, reprice on book/perp moves, live-print fills, reports + push every 10 min (see "Run on a server") |
+| `wsclient.py` | Minimal stdlib websocket client used by the daemon |
+| `deploy/hip4-daemon.service`, `deploy/install.sh` | systemd unit and installer for the daemon (Ubuntu 24.04) |
+| `tests/` | Offline tests with fake market data, RSS and Gemini responses, and mocked websocket messages |
 | `../.github/workflows/hip4-paper.yml` | Offline PR tests and paper runs dispatched by an outside cron-job.org timer every ~10 minutes |
 
 ## Rules (all in `DEFAULT_CONFIG`, override with `--config my.json`)
@@ -36,7 +39,9 @@ measure, on paper, whether quoting survives adverse selection.
   history, not documented by Hyperliquid**; set `sell_min_usd` in a config file if that changes.
 - **Markets:** daily crypto price binaries (protocol "Recurring" SOL, then ETH, then BTC; deployer crypto binaries
   that expire within 36h come after the Recurring one of the same coin), then single-price stock/index binaries on
-  `xyz:` perps by volume. Mid 12-88c, at least 6h to expiry, at least $500 24h volume (YES + NO coin).
+  `xyz:` perps by volume. Mid 12-88c, at least 6h to expiry (fox VWAP dailies: `min_hours_to_expiry_fox`, 4h in the
+  batch run, 1h in the daemon), at least $500 24h volume (YES + NO coin). Fox markets never get opening quotes in
+  their last `fox_no_open_min` (60) minutes.
   Skipped: touch, averaged-price (VWAP / `fox` venue), sports, range/scalar, external-feed, Fed and fallback legs.
   Held markets are worked first (and always, even past `max_markets`), then the top-ranked others.
   A market we already hold is kept until it is flat or settled.
@@ -241,7 +246,7 @@ opened). Sports, touch, range/scalar and external-feed markets stay excluded by 
 
 - `hip4_paper.sqlite`: `runs`, `run_markets` (one row per market worked per run), `orders` (`kept_runs` counts the
   runs an order was kept), `fills`, `positions`, `settlements`, `marks`, `skips`, `markets`, `headline_seen`, `state`. Older ledgers
-  are migrated in place on open (new columns and tables added, nothing reset; `state.schema_version` = 3). Grading
+  are migrated in place on open (new columns and tables added, nothing reset; `state.schema_version` = 4). Grading
   tables: `fill_grades`, `markouts`, `market_outcomes`, `calibration`, `tuning_changes`; `state.learning` holds the
   learned parameters.
 - `events.jsonl`: one line per quote, fill, settlement, cancel, pause, run summary and error
@@ -263,8 +268,63 @@ GitHub: Actions -> **HIP-4 paper market-maker** -> Run workflow, or
 Pull requests run only offline tests, without secrets. A manual run on a feature branch uses that
 branch's code and a copy of the current ledger. Only dispatches on `main` save back to `hip4-data`.
 
+## Run on a server (nonstop daemon)
+
+`hip4/daemon.py` runs the same paper logic continuously (it calls `paper_mm.run()`, so fills, settlement, grading,
+every guard and the ledger schema are the batch run's). Python 3 standard library only; no paid services.
+
+- **Data:** one websocket to `wss://api.hyperliquid.xyz/ws`: `l2Book` + `trades` for each worked outcome (YES and NO
+  coin; held, resting and selected markets) and `l2Book` for their underlying perps (plus perp `trades` for fox VWAP
+  markets). Everything else (outcomeMeta, candles, settlement, books of markets we do not stream) is REST, cached and
+  kept under a self-imposed 800 weight/min.
+- **Repricing:** a light tick runs when a worked YES book's top changes, its perp mid moves by
+  `daemon_perp_move_bps` (2 bp), or a print arrives on it, at most once every `daemon_reprice_throttle_sec` (2 s)
+  per market. Light ticks keep the last selection (`only`), skip the competition filter, grading and headline scan, and
+  are **rolled back** unless something happened (fill, settlement, new/cancelled quote, pause, new equity peak), so
+  the ledger and the daily report only grow with real activity.
+- **Fills:** judged on every public print since the subscription (the subscription starts with the last 30 prints),
+  not REST's last 10, with the same rule (through our price, after placement, half the print's size, each print once).
+- **Every 5 min** (`daemon_select_every_sec`): full market selection with the competition filter, headline scan,
+  self-grading, settlement; always saved. **Every 10 min** (`daemon_report_every_sec`): also `reports/latest.md` and
+  the daily report, then a push of ledger + events + reports to `hip4-data` with `data_branch.sh` when `GITHUB_TOKEN`
+  is set (no token: skipped and logged; the token is passed to git as an http header and never printed).
+- **Daemon-mode config** (`daemon.DAEMON_DEFAULTS`, override in a JSON file via `HIP4_CONFIG`): `min_hours_to_expiry_fox`
+  1.0 (others stay 6h); the exit guard's 3c step is measured from an anchor refreshed at most every
+  `exit_step_interval_sec` (600 s), so a closing quote moves at most 3c more aggressive per 10 min, not per tick.
+  Under 30 min to expiry the exit guard is off as before, and the daily cutoff still stops all quotes 60 min before expiry.
+- **Health:** one log line a minute (websocket state, ticks, saves, errors, markets, quotes, equity, REST calls,
+  last push). `SIGTERM`/`SIGINT` finish the current tick, close the websocket, try a last push and exit 0.
+
+Install (EC2 Ubuntu 24.04, repo cloned at `/opt/hip4`):
+
+```
+cd /opt/hip4 && sudo git pull && sudo bash hip4/deploy/install.sh
+journalctl -u hip4-daemon -f
+```
+
+`install.sh` creates `/opt/hip4/.venv` if needed, creates `/etc/hip4.env` (mode 600) from a template if missing,
+restores the latest ledger + reports from the public `hip4-data` branch into `/var/lib/hip4` (skipped when a ledger
+is already there; `--force-restore` replaces it), installs `hip4-daemon.service` (`Restart=always`, user `ubuntu`,
+`EnvironmentFile=/etc/hip4.env`) and enables and starts it. To save results back to GitHub, put a fine-grained token
+with Contents read/write on this repo only in `/etc/hip4.env` as `GITHUB_TOKEN=...` and
+`sudo systemctl restart hip4-daemon`. Update: `cd /opt/hip4 && sudo git pull && sudo systemctl restart hip4-daemon`.
+One-off check without the websocket: `/opt/hip4/.venv/bin/python hip4/daemon.py --data-dir /tmp/hip4-check --once`.
+
+**Handover (only one writer).** While the daemon owns the ledger, the GitHub Actions batch run must not write
+`hip4-data`. Set the repository variable `HIP4_BATCH_DISABLED=true` (Settings -> Secrets and variables -> Actions ->
+Variables): the workflow's `paper` job is then skipped (a `batch-disabled` job logs why), and `paper_mm.py` itself
+exits without writing when that env (or config `batch_disabled`) is set. Order: set the variable, then run
+`install.sh --force-restore` so the daemon starts from the last batch ledger, then add `GITHUB_TOKEN`. Pausing the
+cron-job.org timer is optional once the variable is set. To go back, delete the variable (and stop the daemon or
+remove its token). If both write anyway, `data_branch.sh` never overwrites the other's newer data: a conflicting save
+keeps the branch as it is and retries next time.
+
 ## Caveats
 
+- Daemon: a quote cancelled in a reprice can miss a print that happened just before the cancel but arrived over the
+  websocket after it (milliseconds); fills during a restart gap are only seen if they are in the 30-print snapshot.
+  The daily report gets one row per saved tick (every 5 min plus every quote change), so it is longer than with the
+  10-min batch. `events.jsonl` grows on the server and is pushed whole.
 - `recentTrades` returns only the latest prints. If more trades happened since our quote than it returns,
   older ones are missed (logged as `trade_window_truncated`), which can only under-count fills.
 - Paper fills ignore queue position and assume a quote rested between runs; a real bot

@@ -46,6 +46,18 @@ python3 hip4/paper_mm.py --data-dir /tmp/hip4-data        # one paper run agains
 
 Or: Actions -> **HIP-4 paper market-maker** -> Run workflow (branch `main`).
 
+## Run on a server
+
+`hip4/daemon.py` runs the same paper bot nonstop (websocket feed, reprices within seconds, fills from every live
+print). On an Ubuntu server with the repo at `/opt/hip4`:
+
+```
+cd /opt/hip4 && sudo git pull && sudo bash hip4/deploy/install.sh
+journalctl -u hip4-daemon -f
+```
+
+Details, the `GITHUB_TOKEN` push and the `HIP4_BATCH_DISABLED` handover: [hip4/README.md](hip4/README.md#run-on-a-server-nonstop-daemon).
+
 ## Caveats
 
 The research behind this found no riskless arbitrage on HIP-4 and expects cents, not dollars, from quoting with $30.

@@ -49,6 +49,7 @@ case "$cmd" in
       rm -f "$idx"
       commit="$(git commit-tree "$tree" -m "${BRANCH}: run $(date -u +%Y-%m-%dT%H:%MZ) (${GITHUB_RUN_ID:-local})")"
       if git push --quiet --force-with-lease="refs/heads/$BRANCH:$base" origin "$commit:refs/heads/$BRANCH"; then
+        echo "$commit" > "$STATE"   # the next save (the daemon saves every 10 min) leases on what we just pushed
         echo "saved $BRANCH @ $commit (attempt $attempt)"; exit 0
       fi
       now="$(remote_sha)"

@@ -1,0 +1,33 @@
+# HIP-4 PAPER market-maker daemon (public data only: no wallet, no keys, no real orders).
+# Installed by hip4/deploy/install.sh to /etc/systemd/system/hip4-daemon.service.
+#   journalctl -u hip4-daemon -f        follow the log (a health line every minute)
+#   sudo systemctl restart hip4-daemon  after a git pull
+[Unit]
+Description=HIP-4 paper market-maker daemon (paper only)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/opt/hip4
+# HIP4_DATA_DIR (default /var/lib/hip4), optional GITHUB_TOKEN (push to hip4-data) and GEMINI_API_KEY (headlines)
+EnvironmentFile=/etc/hip4.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/hip4/.venv/bin/python /opt/hip4/hip4/daemon.py
+Restart=always
+RestartSec=10
+KillSignal=SIGTERM
+TimeoutStopSec=120
+# /var/lib/hip4, owned by the service user
+StateDirectory=hip4
+StateDirectoryMode=0750
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+MemoryMax=600M
+
+[Install]
+WantedBy=multi-user.target

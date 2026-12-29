@@ -40,6 +40,10 @@ DEFAULT_CONFIG = {
     "mid_min": 0.12,
     "mid_max": 0.88,
     "min_hours_to_expiry": 6.0,     # at entry (a market we already hold is kept)
+    # Outfox ("fox") dailies only (added 2026-12-29): they list ~24h ahead and expire 21:00 UTC, so the 6h rule
+    # blocked them 15:00-21:00 UTC. Batch (10-min) runs: 4h. The daemon overrides this to 1.0 (daemon.DAEMON_DEFAULTS).
+    "min_hours_to_expiry_fox": 4.0,
+    "fox_no_open_min": 60,          # fox: no new opening quotes / top-ups under 60 min to expiry (closing quotes only)
     "min_vol24_usd": 500.0,         # 24h notional, YES coin + NO coin (as the research measured it)
     "max_model_gap": 0.05,          # skip if |fair - mid| > 5c
     "vol_realized_weight": 0.5,     # sigma = 50% realized 7d + 50% book-implied
@@ -136,6 +140,9 @@ DEFAULT_CONFIG = {
     "exit_guard_extra_width": 0.02,         # volatile window, no previous closing quote: post at least 2c wider than normal
     "exit_max_step_c": 3.0,                 # in CENTS: a closing quote moves at most 3c more aggressive per run (any run)
     "exit_guard_expiry_min": 30,            # under 30 min to expiry the guard is off (old behaviour)
+    # the 3c step is measured from an anchor price refreshed at most this often (0 = every run, the batch behaviour).
+    # The daemon reprices every few seconds, so it sets 600: at most 3c more aggressive per 10 minutes.
+    "exit_step_interval_sec": 0,
     # ---- Outfox ("fox") binaryPrice markets (added 2026-12-29). They settle on a 60 s average of Outfox's 1 s
     # size-weighted VWAP of the Hyperliquid perp's trades. Fair value uses the HL perp mid as the reference price
     # (proxy: outfox.trade is geo-blocked from the sandbox and GitHub runners) and an averaging-adjusted variance.
@@ -554,6 +561,17 @@ def candidate_rank(spec: dict, vol24: float, cfg: dict = DEFAULT_CONFIG) -> tupl
     return (1, 0, 0, -vol24)
 
 
+def is_fox(spec: dict | None) -> bool:
+    return bool(spec) and spec.get("settle") == "fox_vwap"
+
+
+def min_hours_to_expiry(spec: dict, cfg: dict = DEFAULT_CONFIG) -> float:
+    """Entry rule: hours to expiry a not-held market needs. Fox VWAP dailies have their own (shorter) rule."""
+    if is_fox(spec) and cfg.get("min_hours_to_expiry_fox") is not None:
+        return float(cfg["min_hours_to_expiry_fox"])
+    return float(cfg["min_hours_to_expiry"])
+
+
 def eligibility(spec: dict | None, reason: str | None, book: dict | None, vol24: float, now: float,
                 cfg: dict = DEFAULT_CONFIG, held: bool = False) -> str | None:
     """None if tradable, otherwise the skip reason (kept short, it is logged)."""
@@ -568,8 +586,9 @@ def eligibility(spec: dict | None, reason: str | None, book: dict | None, vol24:
         return "crypto market not daily"
     if spec["expiry"] <= now:
         return "expired"
-    if not held and (spec["expiry"] - now) / 3600 < cfg["min_hours_to_expiry"]:
-        return f"under {cfg['min_hours_to_expiry']:g}h to expiry"
+    mh = min_hours_to_expiry(spec, cfg)
+    if not held and (spec["expiry"] - now) / 3600 < mh:
+        return f"under {mh:g}h to expiry"
     if not held and vol24 < cfg["min_vol24_usd"]:
         return f"24h volume ${vol24:,.0f} < ${cfg['min_vol24_usd']:,.0f}"
     if held:
