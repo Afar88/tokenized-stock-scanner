@@ -23,7 +23,8 @@ from test_hip4_mm import FakeFeed, MultiMarketFeed, T0, recurring  # noqa: E402
 
 TITLE = "Solana validators halt the network"
 LINK = "https://example.org/solana"
-FLAG = dict(market_moving=True, asset="SOL", direction="down", confidence=0.7, reason="Network halted")
+FLAG = dict(market_moving=True, is_recap_or_commentary=False, asset="SOL", direction="down", confidence=0.9,
+            reason="Network halted")
 
 
 def rss(*items):
@@ -114,7 +115,8 @@ class HeadlineTripwire(unittest.TestCase):
         self.assertEqual(result["skips"]["headline tripwire"], 1)
         self.assertEqual(self.rows("SELECT status FROM orders"), [("cancelled",), ("cancelled",)])
         event, = self.events("headline_pause")
-        self.assertEqual((event["outcome"], event["headline"], event["reason"]), (90905, TITLE, FLAG["reason"]))
+        self.assertEqual((event["underlying"], event["headline"], event["reason"]), ("SOL", TITLE, FLAG["reason"]))
+        self.assertNotIn("outcome", event)
         self.assertEqual(event["until"], "2026-12-28T23:10:00+00:00")
         report = (self.path / "reports/latest.md").read_text()
         for text in ("headline tripwire", TITLE, FLAG["reason"], "23:10 UTC"):
@@ -142,7 +144,7 @@ class HeadlineTripwire(unittest.TestCase):
         self.verdict = dict(FLAG, market_moving=False, confidence=1)
         self.assertEqual(len(self.run_at()["quotes"]), 2)
         self.cfg.update(headline_min_confidence=0.8, headline_pause_min=5)
-        self.verdict = FLAG
+        self.verdict = dict(FLAG, confidence=0.79)
         self.google = rss((TITLE, LINK + "/2", T0 + 1))
         self.assertEqual(len(self.run_at(600)["quotes"]), 2)
         self.verdict = dict(FLAG, confidence=0.8)
@@ -205,7 +207,7 @@ class HeadlineTripwire(unittest.TestCase):
 
     def test_recent_matching_rss_only_and_request_format(self):
         self.google = rss((TITLE, LINK + "/old", T0 - 3601), (TITLE, LINK + "/future", T0 + 1))
-        self.coindesk = rss(("Consolidation of Bitcoin miners", LINK + "/other", T0), (TITLE, LINK, T0 - 3600))
+        self.coindesk = rss(("Consolidation of Bitcoin miners", LINK + "/other", T0), (TITLE, LINK, T0 - 2700))
         self.assertFalse(self.run_at()["quotes"])
         query = parse_qs(urlsplit(self.feeds[0].full_url).query)["q"][0]
         for term in ("Solana", "SOL", "when:1h"):
@@ -295,3 +297,83 @@ class HeadlineTripwire(unittest.TestCase):
             self.run_at(600)
             self.assertEqual(classify.call_count, 6)
             self.assertEqual(self.rows("SELECT COUNT(*) FROM headline_seen"), [(6,)])
+
+    # ---- tightened rules: recap/commentary, freshness, one log per pause, per-underlying cap
+    def report(self):
+        return (self.path / "reports/latest.md").read_text()
+
+    def test_recap_or_commentary_never_flags_and_default_threshold(self):
+        self.assertEqual(mc.DEFAULT_CONFIG["headline_min_confidence"], 0.85)
+        self.google = rss(("Solana drops below $150 level", LINK, T0))
+        self.verdict = dict(FLAG, is_recap_or_commentary=True, confidence=0.99)
+        self.assertEqual(len(self.run_at()["quotes"]), 2)
+        self.google = rss((TITLE, LINK + "/2", T0 + 600))
+        self.verdict = dict(FLAG, confidence=0.84)
+        self.assertEqual(len(self.run_at(600)["quotes"]), 2)
+        self.assertFalse(self.events("headline_pause"))
+        self.assertIn("Headlines:** 1 checked, 0 flagged, pauses active: none", self.report())
+        prompt = json.loads(self.gemini[0].data)["contents"][0]["parts"][0]["text"]
+        for text in ("NOT market-moving", "price move", "is_recap_or_commentary", "1%", "next hour"):
+            self.assertIn(text, prompt)
+        schema = json.loads(self.gemini[0].data)["generationConfig"]["responseJsonSchema"]
+        self.assertIn("is_recap_or_commentary", schema["required"])
+        self.verdict = {k: v for k, v in FLAG.items() if k != "is_recap_or_commentary"}
+        self.google = rss((TITLE, LINK + "/3", T0 + 1200))
+        self.assertEqual(len(self.run_at(1200)["quotes"]), 2)
+        self.assertEqual(len(self.events("headline_error")), 1)
+
+    def test_stale_pubdate_is_seen_but_never_classified(self):
+        self.google = rss((TITLE, LINK, T0 - 45 * 60 - 1))
+        self.assertEqual(len(self.run_at()["quotes"]), 2)
+        self.assertFalse(self.gemini)
+        self.assertEqual(self.rows("SELECT link FROM headline_seen"), [(LINK,)])
+        self.assertIn("Headlines:** 1 checked, 0 flagged, pauses active: none", self.report())
+        self.assertEqual(len(self.run_at(300)["quotes"]), 2)
+        self.assertIn("Headlines:** 0 checked", self.report())
+        self.assertFalse(self.gemini)
+
+    def test_undated_item_counts_as_checked_once_but_never_pauses(self):
+        self.google = f"<rss><channel><item><title>{TITLE}</title><link>{LINK}</link></item></channel></rss>".encode()
+        self.assertEqual(len(self.run_at()["quotes"]), 2)
+        self.assertIn("Headlines:** 1 checked, 0 flagged", self.report())
+        self.assertEqual(len(self.run_at(300)["quotes"]), 2)
+        self.assertIn("Headlines:** 0 checked", self.report())
+        self.assertFalse(self.gemini)
+        self.assertFalse(self.events("headline_pause"))
+
+    def test_one_headline_pause_event_per_pause_across_strikes_and_runs(self):
+        self.feed.outcomes.append(recurring(90906))
+        self.feed.vol["#909060"] = 600
+        self.feed.book["#909060"] = self.feed.book["#909050"]
+        for offset in (0, 300, 600, 900):
+            self.assertEqual(self.run_at(offset)["skips"]["headline tripwire"], 2)
+        event, = self.events("headline_pause")
+        self.assertEqual((event["underlying"], event["override"]), ("SOL", False))
+        self.assertIn("published", event)
+        self.assertRegex(self.report(), r"Headlines:\*\* 0 checked, 0 flagged, pauses active: SOL until \d\d:\d\d UTC")
+
+    def test_cap_one_pause_per_underlying_per_window(self):
+        self.assertEqual(mc.DEFAULT_CONFIG["headline_cap_min"], 180)   # 3h by default; shortened here for the market's expiry
+        self.cfg.update(headline_pause_min=10, headline_cap_min=60)
+        self.run_at()                                               # pause 1 starts at T0, ends T0+600
+        for i, offset in enumerate((300, 1200, 3000), 2):           # inside the active pause, then inside the cap
+            self.google = rss((TITLE, f"{LINK}/{i}", T0 + offset))
+            result = self.run_at(offset)
+            self.assertEqual(bool(result["quotes"]), offset > 600)
+        self.assertEqual(len(self.gemini), 4)
+        self.assertEqual(len(self.events("headline_pause")), 1)
+        self.assertIn("1 flagged (1 held back by the 1h cap)", self.report())
+        self.google = rss((TITLE, LINK + "/late", T0 + 3600))
+        self.assertFalse(self.run_at(3600)["quotes"])                # a full window after the first pause started
+        self.assertEqual(len(self.events("headline_pause")), 2)
+
+    def test_high_confidence_flag_overrides_the_cap(self):
+        self.cfg.update(headline_pause_min=10, headline_cap_min=60)
+        self.run_at()
+        self.google = rss((TITLE, LINK + "/2", T0 + 1200))
+        self.verdict = dict(FLAG, confidence=0.95)
+        self.assertFalse(self.run_at(1200)["quotes"])
+        first, second = self.events("headline_pause")
+        self.assertEqual((first["override"], second["override"], second["confidence"]), (False, True, 0.95))
+        self.assertFalse(self.run_at(1200 + 599)["quotes"])
+        self.assertEqual(len(self.run_at(1200 + 601)["quotes"]), 2)

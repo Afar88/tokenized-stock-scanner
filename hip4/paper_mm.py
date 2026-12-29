@@ -442,7 +442,7 @@ def run(data_dir, cfg, feed=None, now=None, log=print, light=False, only=None, g
             return
         headline_blocks.add(oid)
         until = datetime.fromtimestamp(pause["until"], timezone.utc)
-        ev("headline_pause", outcome=oid, underlying=spec["underlying"], **dict(pause, until=until.isoformat()))
+        # headline_pause is logged once by the tripwire when the pause starts; while it lasts the skip/note is enough.
         text = f"{pause['headline']} — {pause['reason']}".replace("`", "'").replace("|", "/")
         why = f"headline tripwire: opening quotes paused until {until:%Y-%m-%d %H:%M} UTC; `{text}`"
         skip(oid, why, "headline tripwire")
@@ -707,11 +707,13 @@ def run(data_dir, cfg, feed=None, now=None, log=print, light=False, only=None, g
         write_reports(L, data_dir, cfg, now, dict(run_id=run_id, status=status, worked=worked, fills=run_fills, settles=run_settles,
                                                   positions=positions, cash=cash, inv_value=inv_value, equity=equity,
                                                   realized=realized_tot, unreal=unreal, fees=fees_tot, note=note, skips=top_skips,
-                                                  dd=dd, outs=outs, posted=posted, kept=kept, comp=comp_info))
+                                                  dd=dd, outs=outs, posted=posted, kept=kept, comp=comp_info,
+                                                  headlines=tripwire.summary()))
     L.db.close()
     if tripwire.checked:
         errors = sum(e["kind"] == "headline_error" for e in events)
-        log(f"headlines: assets={len(tripwire.checked)} calls={tripwire.calls} paused={len(headline_blocks)} errors={errors}")
+        log(f"headlines: assets={len(tripwire.checked)} checked={tripwire.n_checked} calls={tripwire.calls} "
+            f"flagged={tripwire.n_flagged} capped={tripwire.n_capped} paused={len(headline_blocks)} errors={errors}")
     log(f"run {run_id}: {status} markets={list(worked)} new={quotes_posted} kept={len(kept)} fills={nfills} equity={equity:.4f}")
     return dict(run_id=run_id, status=status, market=chosen, markets=list(worked), quotes=resting_now, new_quotes=posted,
                 kept_quotes=kept, fills=nfills, equity=equity, skips=top_skips, persisted=True, positions=len(positions))
@@ -931,6 +933,8 @@ def write_reports(L, data_dir, cfg, now, r):
     guards = [f"#{oid} {m['guard']['text']}" for oid, m in r["worked"].items() if (m.get("guard") or {}).get("text")]
     if guards or not cfg.get("exit_guard_enabled", True):
         lines.append("- **Exit guard:** " + ("; ".join(guards) if cfg.get("exit_guard_enabled", True) else "OFF"))
+    if r.get("headlines"):
+        lines.append(f"- **{r['headlines'].replace(': ', ':** ', 1)}")
     if r["note"]:
         lines.append("- **Notes:** " + "; ".join(r["note"]))
     if r["worked"]:

@@ -131,7 +131,10 @@ DEFAULT_CONFIG = {
     "shock_pause_min": 30,                  # opening quotes off on that market for 30 min
     # Optional RSS + Gemini guard, independent of the calendar and shock rules.
     "headline_tripwire_enabled": True,
-    "headline_min_confidence": 0.7,
+    "headline_min_confidence": 0.85,
+    "headline_max_age_min": 45,             # ignore headlines whose RSS pubDate is older than this
+    "headline_cap_min": 180,                # at most one headline pause per underlying per this window ...
+    "headline_override_confidence": 0.95,   # ... unless a new flag reaches this confidence
     "headline_pause_min": 60,
     "headline_max_calls": 10,               # shared across all markets, including failed calls
     # ---- exit guard (added 2026-12-29 after #91871): the rules above only block OPENING quotes, so a closing quote
