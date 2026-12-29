@@ -13,8 +13,21 @@ Type=simple
 User=ubuntu
 Group=ubuntu
 WorkingDirectory=/opt/hip4
-# HIP4_DATA_DIR (default /var/lib/hip4), optional GITHUB_TOKEN (push to hip4-data) and GEMINI_API_KEY (headlines)
+# Secrets come from AWS SSM Parameter Store (/hip4/github_token, /hip4/gemini_api_key, both optional), fetched
+# before every start by fetch_secrets.sh (a root-owned copy installed by install.sh, so the service user cannot
+# edit what root runs). "+" runs it as root without the sandbox below; it always exits 0.
+ExecStartPre=+/usr/local/lib/hip4/fetch_secrets.sh
+# /run/hip4 (owned by the service user, mode 0700) holds secrets.env. Kept across restarts so a failed SSM call can
+# reuse the last values; removed on stop.
+RuntimeDirectory=hip4
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=restart
+# HIP4_DATA_DIR (default /var/lib/hip4), and optionally GITHUB_TOKEN / GEMINI_API_KEY set by hand.
+# Files are read in this order just before ExecStart (after ExecStartPre has run); for a variable set in both,
+# the later file wins, so secrets.env (when present; "-" = optional) overrides an empty GEMINI_API_KEY= here.
+# Keep secrets.env LAST.
 EnvironmentFile=/etc/hip4.env
+EnvironmentFile=-/run/hip4/secrets.env
 Environment=PYTHONUNBUFFERED=1
 ExecStart=/opt/hip4/.venv/bin/python /opt/hip4/hip4/daemon.py
 Restart=always
