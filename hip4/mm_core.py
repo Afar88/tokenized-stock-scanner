@@ -29,9 +29,9 @@ DEFAULT_CONFIG = {
     "sell_min_usd": 0.0,            # minimum notional for a closing sell of held shares (0 = any whole-share size)
     "open_target_usd": 3.0,         # opening quotes aim at this notional each (falls back to the minimum when cash is short)
     "max_resting_orders": 2,        # per market
-    "max_exposure_usd": 10.0,       # cost basis + new buying order notional, per market
+    "max_exposure_usd": 5.0,        # cost basis + new buying order notional, per market (8 x $5 > $30: the total cap binds)
     "max_total_exposure_usd": 30.0, # cost basis of every position + every resting buying order, all markets
-    "max_markets": 3,               # markets worked at once (held markets count; a held market is always worked)
+    "max_markets": 8,               # markets worked at once (held markets count; a held market is always worked)
     "max_new_market_evals": 12,     # how many not-held markets get a model evaluation per run
     "requote_tolerance": 0.005,     # keep a resting paper order if the new desired price is within 0.5c (same side and purpose)
     "crypto_priority": ["SOL", "ETH", "BTC", "HYPE"],
@@ -44,7 +44,7 @@ DEFAULT_CONFIG = {
     # blocked them 15:00-21:00 UTC. Batch (10-min) runs: 4h. The daemon overrides this to 1.0 (daemon.DAEMON_DEFAULTS).
     "min_hours_to_expiry_fox": 4.0,
     "fox_no_open_min": 60,          # fox: no new opening quotes / top-ups under 60 min to expiry (closing quotes only)
-    "min_vol24_usd": 500.0,         # 24h notional, YES coin + NO coin (as the research measured it)
+    "min_vol24_usd": 200.0,         # 24h notional, YES coin + NO coin (same $200 bar as the competition scan)
     "max_model_gap": 0.05,          # skip if |fair - mid| > 5c
     "vol_realized_weight": 0.5,     # sigma = 50% realized 7d + 50% book-implied
     "stock_vol_floor_mult": 1.3,    # stocks: sigma >= 1.3 x realized
@@ -136,7 +136,7 @@ DEFAULT_CONFIG = {
     "headline_cap_min": 180,                # at most one headline pause per underlying per this window ...
     "headline_override_confidence": 0.95,   # ... unless a new flag reaches this confidence
     "headline_pause_min": 60,
-    "headline_max_calls": 10,               # shared across all markets, including failed calls
+    "headline_max_calls": 16,               # shared across all markets, including failed calls (2 per market at 8)
     # ---- exit guard (added 2026-12-29 after #91871): the rules above only block OPENING quotes, so a closing quote
     # used to chase fair value through a spike (run 100 posted a 51.3c bid that filled at 51.3c on 41-42c prints).
     "exit_guard_enabled": True,

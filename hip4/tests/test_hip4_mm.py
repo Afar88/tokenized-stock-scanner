@@ -598,13 +598,14 @@ class SmallOrders(unittest.TestCase):
     def test_topup_off_by_default(self):
         self.assertFalse(CFG["allow_topup"]); self.assertEqual(CFG["sell_min_usd"], 0.0); self.assertEqual(CFG["min_order_usd"], 1.0)
         self.assertEqual((CFG["open_target_usd"], CFG["max_markets"], CFG["max_exposure_usd"], CFG["max_total_exposure_usd"]),
-                         (3.0, 3, 10.0, 30.0))
+                         (3.0, 8, 5.0, 30.0))
+        self.assertEqual((CFG["min_vol24_usd"], CFG["headline_max_calls"]), (200.0, 16))
 
     def test_per_market_cap(self):
         s = mc.market_spec(recurring())
         want, notes = mc.desired_orders(s, mc.empty_position(1), 0.64, 0.03, dict(bid=0.60, ask=0.68), 30,
-                                        dict(CFG, open_target_usd=12))
-        self.assertEqual(want, [])                                  # each $12 quote is over the $10 per-market cap
+                                        dict(CFG, open_target_usd=6))
+        self.assertEqual(want, [])                                  # each $6 quote is over the $5 per-market cap
         self.assertTrue(any("exposure cap" in n for n in notes))
 
 
@@ -704,7 +705,7 @@ class MultiMarket(unittest.TestCase):
 
     def test_total_cap_squeezes_the_third_market(self):
         f = MultiMarketFeed()
-        cfg = dict(CFG, open_target_usd=6.0)                     # 3 x (2 x $6) = $36 > $30
+        cfg = dict(CFG, max_markets=3, max_exposure_usd=10.0, open_target_usd=6.0)   # 3 x (2 x $6) = $36 > $30
         r = pm.run(self.d, cfg, feed=f, now=T0, log=lambda *a: None)
         self.assertEqual(len(r["markets"]), 3)
         self.assertLessEqual(self.reserved(r["quotes"]), 30 + 1e-9)
@@ -712,6 +713,17 @@ class MultiMarket(unittest.TestCase):
         self.assertLess(self.reserved(third), 12)                  # fell back toward the $1 minimum
         r2 = pm.run(tempfile.mkdtemp(), dict(CFG, max_markets=2), feed=f, now=T0, log=lambda *a: None)
         self.assertEqual(r2["markets"], [90905, 90902])            # max_markets is configurable
+
+    def test_default_eight_slots_and_five_dollar_cap(self):
+        f = MultiMarketFeed()
+        d = tempfile.mkdtemp()
+        r = pm.run(d, dict(CFG, rules_enabled=False), feed=f, now=T0, log=lambda *a: None)
+        self.assertEqual(r["markets"], [90905, 90902, 90903, 87795])   # all 4 eligible fixture markets fit in 8 slots
+        for oid in r["markets"]:
+            for q in (q for q in r["quotes"] if q["outcome"] == oid):
+                self.assertLessEqual(mc.buy_notional(q, None, q["qty"]), 5 + 1e-9)     # each order within $5
+        self.assertLessEqual(self.reserved(r["quotes"]), 30 + 1e-9)                # $30 total still binds
+        shutil.rmtree(d)
 
     def test_held_market_counts_and_comes_first(self):
         f = MultiMarketFeed()
