@@ -152,24 +152,49 @@ Set `GEMINI_API_KEY` as a GitHub Actions repository secret (or in the environmen
 Use a [free-tier Gemini API project](https://ai.google.dev/gemini-api/docs/pricing#gemini-3.5-flash-lite).
 Without a key the guard quietly skips all network calls. Never put a key in the JSON config.
 
-Each run checks resting markets and markets about to get a quote. It searches Google News RSS by
-asset name and ticker (ticker alone for unmapped assets), plus [CoinDesk RSS](https://www.coindesk.com/arc/outboundfeeds/rss/)
-for crypto. Only matching titles published in the last hour qualify. The bot sends the public title and
-asset, not article bodies, positions or orders, to `gemini-3.5-flash-lite` for a structured JSON judgment.
+Each scan (every run, or every 5-min selection tick under the daemon) checks resting markets and markets about
+to get a quote. Feeds, current news only:
+
+- **Google News RSS** search per asset: `https://news.google.com/rss/search?q=("<Name>" OR "<TICKER>") when:1h&hl=en-US&gl=US&ceid=US:en`
+  (`"<TICKER>" when:1h` for unmapped assets). `when:1h` limits it to the last hour.
+- **[CoinDesk RSS](https://www.coindesk.com/arc/outboundfeeds/rss/)** for crypto underlyings.
+
+Items are sorted newest first by RSS `pubDate` (Google News RSS has no sort parameter, so the bot sorts). Only titles
+that name the asset count. A title is sent to Gemini only if its `pubDate` is at most `headline_max_age_min` (45) old;
+older ones and items **without a parseable `pubDate`** are recorded once as checked and can never start a pause. The bot
+sends the public title and asset, not article bodies, positions or orders, to `gemini-3.5-flash-lite` for a structured
+JSON judgment.
+
+The prompt asks only for fresh, discrete, surprising events likely to move the asset more than ~1% within the next hour
+and not already priced in: hacks, outages or halts at major venues, regulatory or court actions, ETF approvals or
+denials, major company news for that stock (earnings surprise, guidance, M&A, CEO exit), macro surprises, war or
+sanctions. Price-move recaps ("Bitcoin drops below $48,000"), technical analysis, opinion and predictions, miner/whale
+flow commentary, minor or regional exchange news and old news are explicitly not market moving. Each verdict also
+carries `is_recap_or_commentary`; a pause needs `market_moving: true`, `is_recap_or_commentary: false` and confidence
+at or above `headline_min_confidence`.
 
 | `--config` key | Default | Effect |
 |---|---:|---|
 | `headline_tripwire_enabled` | `true` | Independent of `rules_enabled`; set to `false` to bypass the guard |
-| `headline_min_confidence` | `0.7` | Pause only for `market_moving: true` at or above this confidence |
-| `headline_pause_min` | `60` | Pause from detection, not publication; a new flag can extend it |
+| `headline_min_confidence` | `0.85` | Minimum confidence for a flag |
+| `headline_max_age_min` | `45` | Ignore titles whose RSS `pubDate` is older than this |
+| `headline_pause_min` | `60` | Pause length, from detection, not publication |
+| `headline_cap_min` | `180` | At most one headline pause per underlying per this window (measured from the last pause start) ... |
+| `headline_override_confidence` | `0.95` | ... unless a new flag reaches this confidence (it then starts a fresh pause) |
 | `headline_max_calls` | `10` | Total Gemini attempts per run, shared across assets, newest titles first |
 
-SQLite records links in `headline_seen` when submitted, even on a failed call. For a title naming multiple
-candidate or resting assets, one call requests an array of separate verdicts, one per matching ticker.
-Duplicates never restart a pause. Unsent items can be considered next run while still fresh. Pauses persist in `state` by
-underlying so another strike on the same asset cannot bypass one. A pause cancels resting openings
-and blocks new openings and top-ups, **not closing quotes**. The `headline_pause` event and
-`headline tripwire` skip in `reports/latest.md` include the title, reason and UTC deadline.
+SQLite records links in `headline_seen` when submitted or skipped as stale/undated, even on a failed call. For a title
+naming multiple candidate or resting assets, one call requests an array of separate verdicts, one per matching ticker.
+Duplicates never restart a pause. Unsent fresh items can be considered next run while still fresh. Pauses persist in
+`state` by underlying (`headline_pause:<underlying>`, last start in `headline_last_pause:<underlying>`) so another
+strike on the same asset cannot bypass one. A pause cancels resting openings and blocks new openings and top-ups,
+**not closing quotes**.
+
+`headline_pause` is written to `events.jsonl` **once, when a pause starts** (underlying, title, link, `published`,
+reason, confidence, UTC deadline, `override`), not on every tick. While a pause lasts, the `headline tripwire` skip and
+the note in `reports/latest.md` carry the title, reason and deadline. The report also has one line:
+`Headlines: N checked, M flagged, pauses active: BTC until 20:10 UTC` (N new matching titles this scan, M verdicts
+that passed the rules, with flags held back by the cap noted in brackets).
 
 RSS and Gemini requests time out after 10 seconds. An unavailable feed is skipped; invalid JSON, rate
 limits and other Gemini errors stop further classification for that run. `headline_error` records the
