@@ -358,6 +358,9 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
     underlyings.update(spec["underlying"] for spec in resting_specs.values() if spec)
     tripwire = Tripwire(L, cfg, clock, ev, underlyings)
     headline_blocks = set()
+    # exit guard memory: last closing-quote price per held market, dropped once the position is flat or flips side
+    exit_last = {k: v for k, v in (L.get("exit_last", {}) or {}).items()
+                 if int(k) in positions and v.get("pos_side") == positions[int(k)]["side"]}
 
     def skip(oid, why, key=None):
         skip_reasons[key or why] = skip_reasons.get(key or why, 0) + 1
@@ -476,6 +479,7 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
                 continue
             if rule_block or oid in headline_blocks:
                 want = [d for d in want if d["purpose"] == "reduce"]      # no top-up while a rule blocks opening
+            guard = exit_guard(L, cfg, oid, spec, p, want, now, headline_blocks, exit_last, run_id) if is_held else None
             if not is_held and not want:
                 skip(oid, "no quotes fit: " + ("; ".join(notes) or "none"), "no quotes fit the budget/caps")
                 continue
@@ -485,7 +489,7 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
             slots += 1
             L.remember_market(spec, fm, o.get("description", ""), now)
             worked[oid] = dict(oid=oid, spec=spec, state="reduce only (bad book)" if bad else ("reduce" if p["qty"] else "quote"),
-                               pos=p, want=want, keep=keep, place=place, notes=notes,
+                               pos=p, want=want, keep=keep, place=place, notes=notes, guard=guard,
                                fair=dict(fair=fv["fair"], lo=fv["lo"], hi=fv["hi"], S=S, sigma=sig, s_real=s_real, s_imp=s_imp,
                                          w=w, bid=b.get("bid"), ask=b.get("ask"), fm=fm, wm=lp["width_mult"], vw=lp["vol_w"]))
         # A later feed can flag an earlier market in a multi-asset story.
@@ -498,6 +502,7 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
                     del worked[oid]
                 else:
                     m["want"] = [d for d in m["want"] if d["purpose"] == "reduce"]
+                    m["guard"] = exit_guard(L, cfg, oid, m["spec"], m["pos"], m["want"], now, headline_blocks, exit_last, run_id)
                     m["keep"], _, m["place"] = mc.reconcile(resting.get(oid, []), m["want"], cfg)
         if not worked:
             if stale:
@@ -537,6 +542,17 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
             ev("quote", outcome=oid, side=d["side"], px=d["px"], qty=d["qty"], purpose=d["purpose"],
                fair=round(f_.get("fair") or 0, 4), width=round(f_.get("w") or 0, 4), book=[f_.get("bid"), f_.get("ask")])
         m["quotes"] = [q for q in kept + posted if q["outcome"] == oid]
+        g = m.get("guard")
+        if g:
+            g["text"] = exit_guard_text(g)
+            m["notes"].append(g["text"]); note.append(f"#{oid} {g['text']}")
+            ev("exit_guard", outcome=oid, side=g["side"], action=g["reason"], wanted_px=g["wanted"], px=g["px"],
+               prev_px=g["prev"], windows=g["windows"], text=g["text"])
+        red = next((q for q in m["quotes"] if q["purpose"] == "reduce"), None)
+        if red and oid in positions:
+            exit_last[str(oid)] = dict(side=red["side"], px=red["px"], pos_side=positions[oid]["side"], run_id=run_id, ts=now)
+    if data_ok:
+        L.put("exit_last", exit_last)
     resting_now = kept + posted
     quotes_posted = len(posted)
     chosen = next(iter(worked), None) or (stale[0] if stale else None)
@@ -669,6 +685,68 @@ def rule_check(L, feed, cfg, oid, spec, book, now, ev, cache):
     return None, extra
 
 
+def exit_windows(L, cfg, oid, spec, now, headline_blocks):
+    """Volatile windows on this market now, in which a closing quote may not get more aggressive."""
+    out = []
+    cls = mr.underlying_class(spec["underlying"])
+    if cfg.get("rules_enabled", True):
+        if spec.get("stock") and cls in cfg.get("us_hours_classes", []):
+            ses = mr.us_session(now)
+            mins = cfg.get("us_open_extra_width_min", 30)
+            if ses["is_open"] and ses["minutes_since_open"] is not None and ses["minutes_since_open"] < mins:
+                out.append(f"US open first {mins:g} min")
+        if cfg.get("shock_enabled", True):
+            cur = (L.get("shock_until", {}) or {}).get(str(oid))
+            if cur and now < cur[0]:
+                out.append("shock breaker pause")
+        if cls in cfg.get("macro_classes", []):
+            why = mr.macro_block(now, cfg)
+            if why and why.startswith("macro release"):
+                out.append("macro release pause")
+    if oid in headline_blocks:
+        out.append("headline pause")
+    return out
+
+
+def prev_close_px(L, exit_last, oid, side, pos, run_id):
+    """Price of the previous closing quote on this market for this position, or None."""
+    e = exit_last.get(str(oid))
+    if e:
+        return e["px"] if e.get("side") == side and e.get("pos_side") == pos["side"] else None
+    # ledgers from before the guard: the closing order that rested in the run just before this one
+    r = L.db.execute("SELECT px FROM orders WHERE outcome=? AND purpose='reduce' AND side=? AND last_run_id=? "
+                     "ORDER BY id DESC LIMIT 1", (oid, side, run_id - 1)).fetchone()
+    return r[0] if r else None
+
+
+def exit_guard(L, cfg, oid, spec, pos, want, now, headline_blocks, exit_last, run_id):
+    """Apply the exit guard to this market's closing quote in `want` (in place). Returns what it changed, or None."""
+    d = next((x for x in want if x["purpose"] == "reduce"), None)
+    if d is None or not pos.get("qty"):
+        return None
+    base = d.setdefault("want_px", d["px"])      # the normal price (kept so a second pass starts from it)
+    d["px"] = base
+    if not cfg.get("exit_guard_enabled", True) or spec["expiry"] - now < cfg.get("exit_guard_expiry_min", 30) * 60:
+        return None
+    windows = exit_windows(L, cfg, oid, spec, now, headline_blocks)
+    prev = prev_close_px(L, exit_last, oid, d["side"], pos, run_id)
+    px, reason = mc.guard_exit_price(d["side"], base, prev, bool(windows), cfg)
+    d["px"] = px
+    if reason is None:
+        return None
+    return dict(side=d["side"], wanted=base, px=px, prev=prev, reason=reason, windows=windows)
+
+
+def exit_guard_text(g):
+    why = ", ".join(g["windows"])
+    if g["reason"] == "held":
+        return f"exit guard: held {g['side']} at {fmt_c(g['px'])} (wanted {fmt_c(g['wanted'])}; {why})"
+    if g["reason"] == "wider":
+        return f"exit guard: widened {g['side']} to {fmt_c(g['px'])} (wanted {fmt_c(g['wanted'])}; no previous closing quote; {why})"
+    return (f"exit guard: step-limited {g['side']} to {fmt_c(g['px'])} (wanted {fmt_c(g['wanted'])}; "
+            f"previous {fmt_c(g['prev'])}, max step)")
+
+
 def rules_line(cfg, now, L):
     """One report line: US session, next macro release, active shock pauses."""
     ses = mr.us_session(now)
@@ -712,6 +790,9 @@ def write_reports(L, data_dir, cfg, now, r):
               f"- **PnL:** realized {usd(r['realized'])} (after fees), unrealized {usd(r['unreal'])}; fees paid ${r['fees']:,.4f}",
               f"- **Drawdown guard:** {r['dd']}",
               rules_line(cfg, now, L)]
+    guards = [f"#{oid} {m['guard']['text']}" for oid, m in r["worked"].items() if (m.get("guard") or {}).get("text")]
+    if guards or not cfg.get("exit_guard_enabled", True):
+        lines.append("- **Exit guard:** " + ("; ".join(guards) if cfg.get("exit_guard_enabled", True) else "OFF"))
     if r["note"]:
         lines.append("- **Notes:** " + "; ".join(r["note"]))
     if r["worked"]:
