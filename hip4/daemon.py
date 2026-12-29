@@ -691,6 +691,21 @@ class Daemon:
         self.log("stopped cleanly")
 
 
+SAFE_ROOTS = ("/var/lib/", "/var/tmp/", "/tmp/", "/opt/", "/srv/", "/home/", "/etc/")
+
+
+def checked_path(p, what, suffix=None):
+    """Resolve a path given on the command line / in the environment and keep it under the usual roots
+    (or the repo / current directory), so a bad argument cannot point the daemon at a system directory."""
+    real = os.path.realpath(os.path.expanduser(str(p)))
+    roots = SAFE_ROOTS + tuple(os.path.realpath(x) + os.sep for x in (os.path.dirname(HERE), os.getcwd()))
+    if not any((real + os.sep).startswith(r) for r in roots) or "\0" in real:
+        raise SystemExit(f"{what} {real!r} is outside the allowed directories ({', '.join(SAFE_ROOTS)}, repo, cwd)")
+    if suffix and not real.endswith(suffix):
+        raise SystemExit(f"{what} must be a {suffix} file")
+    return real
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--data-dir", default=os.environ.get("HIP4_DATA_DIR") or "/var/lib/hip4",
@@ -700,8 +715,10 @@ def main(argv=None):
     ap.add_argument("--repo-dir", default=os.path.dirname(HERE), help="git checkout used to push hip4-data")
     ap.add_argument("--once", action="store_true", help="one selection tick with reports, no websocket, then exit")
     a = ap.parse_args(argv)
-    cfg = daemon_config(a.config)
-    d = Daemon(a.data_dir, cfg, repo_dir=a.repo_dir)
+    data_dir = checked_path(a.data_dir, "data dir")
+    repo_dir = checked_path(a.repo_dir, "repo dir")
+    cfg = daemon_config(checked_path(a.config, "config", ".json") if a.config else None)
+    d = Daemon(data_dir, cfg, repo_dir=repo_dir)
     if a.once:
         r = d.tick(select=True, reports=True)
         d.log(f"once: {r.get('status')} markets={r.get('markets')} equity={r.get('equity')}")

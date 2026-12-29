@@ -333,6 +333,15 @@ class Handover(unittest.TestCase):
         self.assertFalse(pm.batch_disabled({}, env={"HIP4_BATCH_DISABLED": ""}))
         self.assertTrue(pm.batch_disabled({"batch_disabled": True}, env={}))
 
+    def test_cli_paths_are_checked(self):
+        self.assertEqual(dm.checked_path("/var/lib/hip4", "data dir"), "/var/lib/hip4")
+        with self.assertRaises(SystemExit):
+            dm.checked_path("/usr/bin", "data dir")
+        with self.assertRaises(SystemExit):
+            dm.checked_path("/var/lib/../../usr", "data dir")
+        with self.assertRaises(SystemExit):
+            dm.checked_path("/etc/hip4.txt", "config", ".json")
+
 
 class WebSocketFrames(unittest.TestCase):
     def test_fragmented_text_ping_and_masking(self):

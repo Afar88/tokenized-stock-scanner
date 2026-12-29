@@ -61,7 +61,8 @@ class WebSocket:
             raw.close()
             raise WSClosed(f"handshake refused: {lines[0][:80]}")
         hdr = {ln.split(":", 1)[0].strip().lower(): ln.split(":", 1)[1].strip() for ln in lines[1:] if ":" in ln}
-        want = base64.b64encode(hashlib.sha1((key + GUID).encode()).digest()).decode()
+        # SHA-1 is what RFC 6455 prescribes for this handshake check; it protects nothing
+        want = base64.b64encode(hashlib.sha1((key + GUID).encode(), usedforsecurity=False).digest()).decode()
         if hdr.get("sec-websocket-accept") != want:
             raw.close()
             raise WSClosed("bad Sec-WebSocket-Accept")

@@ -10,23 +10,23 @@
 # 4. installs hip4/deploy/hip4-daemon.service and enables + (re)starts it
 # Paper only. No keys are needed; GITHUB_TOKEN in /etc/hip4.env only enables saving back to hip4-data.
 set -euo pipefail
-[ "$(id -u)" = 0 ] || exec sudo bash "$0" "$@"
+[[ "$(id -u)" = 0 ]] || exec sudo bash "$0" "$@"
 
 REPO_DIR="${REPO_DIR:-/opt/hip4}"
 RUN_USER="${RUN_USER:-ubuntu}"
 ENV_FILE=/etc/hip4.env
 UNIT=/etc/systemd/system/hip4-daemon.service
 FORCE_RESTORE=0
-[ "${1:-}" = "--force-restore" ] && FORCE_RESTORE=1
+[[ "${1:-}" = "--force-restore" ]] && FORCE_RESTORE=1
 
 cd "$REPO_DIR"
-[ -f hip4/daemon.py ] || { echo "no hip4/daemon.py in $REPO_DIR (git pull first)"; exit 1; }
+[[ -f hip4/daemon.py ]] || { echo "no hip4/daemon.py in $REPO_DIR (git pull first)"; exit 1; }
 
 echo "== packages"
 need=()
 command -v git >/dev/null || need+=(git)
 python3 -c "import venv, ensurepip" 2>/dev/null || need+=(python3-venv)
-if [ ${#need[@]} -gt 0 ]; then
+if [[ ${#need[@]} -gt 0 ]]; then
   apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${need[@]}"
 fi
 
@@ -34,15 +34,15 @@ echo "== ownership: $REPO_DIR -> $RUN_USER (the daemon runs git here to save hip
 chown -R "$RUN_USER:$RUN_USER" "$REPO_DIR"
 
 echo "== venv"
-if [ ! -x "$REPO_DIR/.venv/bin/python" ]; then
+if [[ ! -x "$REPO_DIR/.venv/bin/python" ]]; then
   sudo -u "$RUN_USER" python3 -m venv "$REPO_DIR/.venv"
 fi
-if [ -s hip4/requirements-daemon.txt ]; then
+if [[ -s hip4/requirements-daemon.txt ]]; then
   sudo -u "$RUN_USER" "$REPO_DIR/.venv/bin/pip" install -q -r hip4/requirements-daemon.txt
 fi
 
 echo "== $ENV_FILE"
-if [ ! -f "$ENV_FILE" ]; then
+if [[ ! -f "$ENV_FILE" ]]; then
   cat > "$ENV_FILE" <<'EOF'
 # HIP-4 paper daemon settings (read by systemd; keep mode 600)
 HIP4_DATA_DIR=/var/lib/hip4
@@ -64,13 +64,13 @@ DATA_DIR="$(sed -n 's/^HIP4_DATA_DIR=//p' "$ENV_FILE" | tail -1)"; DATA_DIR="${D
 echo "== data dir $DATA_DIR"
 mkdir -p "$DATA_DIR/reports" "$DATA_DIR/.state"
 chown -R "$RUN_USER:$RUN_USER" "$DATA_DIR"; chmod 750 "$DATA_DIR"
-if [ -f "$DATA_DIR/hip4_paper.sqlite" ] && [ "$FORCE_RESTORE" != 1 ]; then
+if [[ -f "$DATA_DIR/hip4_paper.sqlite" ]] && [[ "$FORCE_RESTORE" != 1 ]]; then
   echo "ledger already present; not restoring (use --force-restore to replace it with hip4-data)"
 else
   systemctl stop hip4-daemon 2>/dev/null || true
   tmp="$(sudo -u "$RUN_USER" mktemp -d)"
   sudo -u "$RUN_USER" env RUNNER_TEMP="$DATA_DIR/.state" bash hip4/data_branch.sh restore "$tmp/data"
-  if [ -n "$(ls -A "$tmp/data" 2>/dev/null)" ]; then
+  if [[ -n "$(ls -A "$tmp/data" 2>/dev/null)" ]]; then
     sudo -u "$RUN_USER" cp -a "$tmp/data/." "$DATA_DIR/"
     echo "restored hip4-data into $DATA_DIR"
   fi
