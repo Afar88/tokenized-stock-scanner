@@ -161,6 +161,48 @@ class HeadlineTripwire(unittest.TestCase):
         self.assertEqual(len(self.gemini), 1)
         self.assertEqual(self.rows("SELECT link FROM headline_seen"), [(LINK,)])
 
+    def test_shared_link_gets_one_call_but_separate_asset_verdicts(self):
+        self.feed = MultiMarketFeed()
+        self.google = self.coindesk = rss(("Solana stablecoin moves to Ethereum", LINK, T0))
+        self.verdict = [dict(FLAG, market_moving=False), dict(FLAG, asset="ETH", direction="up")]
+        for offset in (0, 600):
+            run = self.run_at(offset)
+            self.assertIn(90905, run["markets"])
+            self.assertNotIn(90902, run["markets"])
+            self.assertEqual(run["skips"]["headline tripwire"], 1)
+        request, = self.gemini
+        schema = json.loads(request.data)["generationConfig"]["responseJsonSchema"]
+        self.assertEqual(schema["items"]["properties"]["asset"]["enum"], ["ETH", "SOL"])
+        self.assertEqual(self.rows("SELECT link FROM headline_seen"), [(LINK,)])
+
+    def test_later_feed_can_pull_earlier_asset_before_placement(self):
+        self.feed = MultiMarketFeed()
+        self.google = rss()
+        self.cfg["max_markets"] = 1
+        self.run_at()
+        self.cfg["max_markets"] = 3
+        self.verdict = [FLAG, dict(FLAG, asset="ETH", market_moving=False)]
+
+        def eth_only(request, timeout):
+            if "Ethereum" in request.full_url:
+                return io.BytesIO(rss(("Ethereum gains as Solana halts", LINK, T0 + 5)))
+            return self.urlopen(request, timeout)
+
+        self.http.side_effect = eth_only
+        result = self.run_at(600)
+        self.assertIn(90902, result["markets"])
+        self.assertNotIn(90905, result["markets"])
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM orders WHERE outcome=90905 AND status='open'"), [(0,)])
+        self.assertEqual(len(self.gemini), 1)
+
+    def test_missing_or_duplicate_asset_in_batch_fails_open(self):
+        self.feed = MultiMarketFeed()
+        for i, response in enumerate(([FLAG], [FLAG, FLAG])):
+            self.google = rss(("SOL and ETH news", LINK + str(i), T0))
+            self.verdict = response
+            self.assertEqual(self.run_at(i)["markets"], [90905, 90902, 90903])
+        self.assertEqual(len(self.events("headline_error")), 2)
+
     def test_recent_matching_rss_only_and_request_format(self):
         self.google = rss((TITLE, LINK + "/old", T0 - 3601), (TITLE, LINK + "/future", T0 + 1))
         self.coindesk = rss(("Consolidation of Bitcoin miners", LINK + "/other", T0), (TITLE, LINK, T0 - 3600))
@@ -244,11 +286,11 @@ class HeadlineTripwire(unittest.TestCase):
         self.cfg.update(headline_max_calls=3)
         self.google = rss(*[(sym + " update", LINK + sym + str(i), T0 - i)
                             for sym in ("SOL", "ETH", "BTC") for i in range(2)])
-        def not_moving(key, ticker, name, title):
-            return dict(FLAG, asset=ticker, market_moving=False)
+        def not_moving(key, tickers, title):
+            return [dict(FLAG, asset=ticker, market_moving=False) for ticker in tickers]
         with patch.object(ht, "classify", side_effect=not_moving) as classify:
             self.run_at()
-            self.assertEqual([c.args[1] for c in classify.call_args_list], ["SOL", "ETH", "BTC"])
+            self.assertEqual([c.args[1] for c in classify.call_args_list], [["SOL"], ["ETH"], ["BTC"]])
             self.assertEqual(self.rows("SELECT COUNT(*) FROM headline_seen"), [(3,)])
             self.run_at(600)
             self.assertEqual(classify.call_count, 6)

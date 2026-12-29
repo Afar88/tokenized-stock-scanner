@@ -129,8 +129,9 @@ asset, not article bodies, positions or orders, to `gemini-3.8-flash` for a stru
 | `headline_pause_min` | `60` | Pause from detection, not publication; a new flag can extend it |
 | `headline_max_calls` | `10` | Total Gemini attempts per run, shared across assets, newest titles first |
 
-SQLite records links in `headline_seen` when submitted, even on a failed call. Duplicates never restart
-a pause. Unsent items can be considered next run while still fresh. Pauses persist in `state` by
+SQLite records links in `headline_seen` when submitted, even on a failed call. For a title naming multiple
+candidate or resting assets, one call requests an array of separate verdicts, one per matching ticker.
+Duplicates never restart a pause. Unsent items can be considered next run while still fresh. Pauses persist in `state` by
 underlying so another strike on the same asset cannot bypass one. A pause cancels resting openings
 and blocks new openings and top-ups, **not closing quotes**. The `headline_pause` event and
 `headline tripwire` skip in `reports/latest.md` include the title, reason and UTC deadline.

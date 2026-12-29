@@ -353,7 +353,10 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
         resting.setdefault(r[1], []).append(dict(id=r[0], outcome=r[1], side=r[2], px=r[3], remaining=r[4], purpose=r[5], placed_ms=r[6]))
     worked = {}      # oid -> per-market record (in working order); markets not here get every resting order cancelled
     stale = []
-    tripwire = Tripwire(L, cfg, clock, ev)
+    resting_specs = {oid: L.spec(oid)[0] for oid in resting}
+    underlyings = {spec["underlying"] for spec, _ in cands.values()}
+    underlyings.update(spec["underlying"] for spec in resting_specs.values() if spec)
+    tripwire = Tripwire(L, cfg, clock, ev, underlyings)
     headline_blocks = set()
 
     def skip(oid, why, key=None):
@@ -373,8 +376,7 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
         note.append(f"#{oid} {why}")
 
     # Resting markets may drop out of the ranking or fail another filter before we price them again.
-    for oid in resting:
-        spec, _ = L.spec(oid)
+    for oid, spec in resting_specs.items():
         if spec:
             check_headlines(oid, spec)
 
@@ -486,6 +488,17 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
                                pos=p, want=want, keep=keep, place=place, notes=notes,
                                fair=dict(fair=fv["fair"], lo=fv["lo"], hi=fv["hi"], S=S, sigma=sig, s_real=s_real, s_imp=s_imp,
                                          w=w, bid=b.get("bid"), ask=b.get("ask"), fm=fm, wm=lp["width_mult"], vw=lp["vol_w"]))
+        # A later feed can flag an earlier market in a multi-asset story.
+        for oid, m in list(worked.items()):
+            if not m["want"] or oid in headline_blocks:
+                continue
+            check_headlines(oid, m["spec"])
+            if oid in headline_blocks:
+                if oid not in positions:
+                    del worked[oid]
+                else:
+                    m["want"] = [d for d in m["want"] if d["purpose"] == "reduce"]
+                    m["keep"], _, m["place"] = mc.reconcile(resting.get(oid, []), m["want"], cfg)
         if not worked:
             if stale:
                 status = "STALE"
