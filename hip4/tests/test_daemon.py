@@ -341,6 +341,7 @@ class Handover(unittest.TestCase):
             dm.checked_path("/var/lib/../../usr", "data dir")
         with self.assertRaises(SystemExit):
             dm.checked_path("/etc/hip4.txt", "config", ".json")
+        self.assertEqual(dm.checked_path("/etc/hip4.json", "config", ".json"), "/etc/hip4.json")
 
 
 class WebSocketFrames(unittest.TestCase):

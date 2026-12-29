@@ -3,7 +3,7 @@
 
 Paper only, like hip4/paper_mm.py: public Hyperliquid data, no wallet, no signing, no real orders.
 
-    python3 hip4/daemon.py [--data-dir /var/lib/hip4] [--config my.json] [--once]
+    HIP4_DATA_DIR=/var/lib/hip4 [HIP4_CONFIG=/etc/hip4.json] python3 hip4/daemon.py [--once]
 
 It reuses paper_mm.run() (and through it mm_core, grading, market_rules and the headline tripwire), so the fill
 rule, settlement, grading, guards and the sqlite ledger schema are exactly the batch run's. What changes is where
@@ -691,7 +691,7 @@ class Daemon:
         self.log("stopped cleanly")
 
 
-SAFE_ROOTS = ("/var/lib/", "/var/tmp/", "/tmp/", "/opt/", "/srv/", "/home/", "/etc/")
+SAFE_ROOTS = ("/var/lib/", "/opt/", "/srv/", "/home/", "/etc/")
 
 
 def checked_path(p, what, suffix=None):
@@ -699,7 +699,7 @@ def checked_path(p, what, suffix=None):
     (or the repo / current directory), so a bad argument cannot point the daemon at a system directory."""
     real = os.path.realpath(os.path.expanduser(str(p)))
     roots = SAFE_ROOTS + tuple(os.path.realpath(x) + os.sep for x in (os.path.dirname(HERE), os.getcwd()))
-    if not any((real + os.sep).startswith(r) for r in roots) or "\0" in real:
+    if "\0" in real or not (real + os.sep).startswith(roots):
         raise SystemExit(f"{what} {real!r} is outside the allowed directories ({', '.join(SAFE_ROOTS)}, repo, cwd)")
     if suffix and not real.endswith(suffix):
         raise SystemExit(f"{what} must be a {suffix} file")
@@ -707,17 +707,18 @@ def checked_path(p, what, suffix=None):
 
 
 def main(argv=None):
+    # Paths come from the environment (systemd's EnvironmentFile), not the command line:
+    #   HIP4_DATA_DIR  ledger, events and reports (default /var/lib/hip4)
+    #   HIP4_CONFIG    optional JSON overriding mm_core.DEFAULT_CONFIG / DAEMON_DEFAULTS keys
+    #   HIP4_REPO_DIR  git checkout used to push hip4-data (default: this repo)
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--data-dir", default=os.environ.get("HIP4_DATA_DIR") or "/var/lib/hip4",
-                    help="ledger, events and reports (env HIP4_DATA_DIR; default /var/lib/hip4)")
-    ap.add_argument("--config", default=os.environ.get("HIP4_CONFIG") or None,
-                    help="JSON overriding mm_core.DEFAULT_CONFIG / DAEMON_DEFAULTS keys (env HIP4_CONFIG)")
-    ap.add_argument("--repo-dir", default=os.path.dirname(HERE), help="git checkout used to push hip4-data")
     ap.add_argument("--once", action="store_true", help="one selection tick with reports, no websocket, then exit")
     a = ap.parse_args(argv)
-    data_dir = checked_path(a.data_dir, "data dir")
-    repo_dir = checked_path(a.repo_dir, "repo dir")
-    cfg = daemon_config(checked_path(a.config, "config", ".json") if a.config else None)
+    env = os.environ
+    data_dir = checked_path(env.get("HIP4_DATA_DIR") or "/var/lib/hip4", "HIP4_DATA_DIR")
+    repo_dir = checked_path(env.get("HIP4_REPO_DIR") or os.path.dirname(HERE), "HIP4_REPO_DIR")
+    conf = env.get("HIP4_CONFIG")
+    cfg = daemon_config(checked_path(conf, "HIP4_CONFIG", ".json") if conf else None)
     d = Daemon(data_dir, cfg, repo_dir=repo_dir)
     if a.once:
         r = d.tick(select=True, reports=True)

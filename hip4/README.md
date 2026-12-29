@@ -308,7 +308,8 @@ is already there; `--force-restore` replaces it), installs `hip4-daemon.service`
 `EnvironmentFile=/etc/hip4.env`) and enables and starts it. To save results back to GitHub, put a fine-grained token
 with Contents read/write on this repo only in `/etc/hip4.env` as `GITHUB_TOKEN=...` and
 `sudo systemctl restart hip4-daemon`. Update: `cd /opt/hip4 && sudo git pull && sudo systemctl restart hip4-daemon`.
-One-off check without the websocket: `/opt/hip4/.venv/bin/python hip4/daemon.py --data-dir /tmp/hip4-check --once`.
+One-off check without the websocket: `HIP4_DATA_DIR=$HOME/hip4-check /opt/hip4/.venv/bin/python hip4/daemon.py --once`
+(paths come from the environment: `HIP4_DATA_DIR`, `HIP4_CONFIG`, `HIP4_REPO_DIR`; they must sit under /var/lib, /opt, /srv, /home, /etc or the repo).
 
 **Handover (only one writer).** While the daemon owns the ledger, the GitHub Actions batch run must not write
 `hip4-data`. Set the repository variable `HIP4_BATCH_DISABLED=true` (Settings -> Secrets and variables -> Actions ->
