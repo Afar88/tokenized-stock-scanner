@@ -81,6 +81,15 @@ class HeadlineTripwire(unittest.TestCase):
         finally:
             db.close()
 
+    def test_trade_during_classification_cannot_fill_a_new_quote(self):
+        self.verdict = dict(FLAG, market_moving=False)
+        with patch.object(pm.time, "time", side_effect=lambda: T0 + (10 if self.gemini else 0)):
+            result = pm.run(self.path, self.cfg, feed=self.feed, log=lambda *_: None)
+        bid = next(q for q in result["quotes"] if q["side"] == "bid")
+        self.feed.trade_rows["#909050"] = [dict(px=str(bid["px"] - 0.01), sz="2", time=int((T0 + 5)*1000), tid=7)]
+        self.assertEqual(self.run_at(600)["fills"], 0)
+        self.assertEqual(self.rows("SELECT DISTINCT placed_ms FROM orders WHERE run_id=1"), [((T0 + 10)*1000,)])
+
     def test_flag_pulls_openings_persists_and_expires(self):
         self.google = rss()
         self.assertEqual(len(self.run_at()["quotes"]), 2)

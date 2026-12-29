@@ -210,7 +210,8 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
     os.makedirs(os.path.join(data_dir, "reports"), exist_ok=True)
     L = Ledger(os.path.join(data_dir, "hip4_paper.sqlite"))
     ev_path = os.path.join(data_dir, "events.jsonl")
-    now = now or time.time()
+    clock = time.time if now is None else lambda: now
+    now = clock()
     now_ms = int(now * 1000)
     events = []
 
@@ -491,6 +492,8 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
             elif status == "OK":
                 status = "NO_MARKET"; note.append("no market passed the filters")
 
+    # A trade during the news checks cannot fill a quote we have not placed yet.
+    placed_ms = int(clock() * 1000)
     # cancel every resting order not kept; place the new ones
     kept_ids = {e["id"] for m in worked.values() for e, _ in m["keep"]}
     n_cancel = 0
@@ -514,7 +517,7 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
         for d in m["place"]:
             cur = L.db.execute("INSERT INTO orders(run_id, outcome, side, px, qty, remaining, purpose, placed_ms, status, fair, width, book_bid, book_ask, kept_runs, last_run_id)"
                                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,0,?)",
-                               (run_id, oid, d["side"], d["px"], d["qty"], d["qty"], d["purpose"], now_ms, "open", f_.get("fair"), f_.get("w"),
+                               (run_id, oid, d["side"], d["px"], d["qty"], d["qty"], d["purpose"], placed_ms, "open", f_.get("fair"), f_.get("w"),
                                 f_.get("bid"), f_.get("ask"), run_id))
             q = dict(outcome=oid, side=d["side"], px=d["px"], qty=d["qty"], purpose=d["purpose"], kept=False, order_id=cur.lastrowid)
             posted.append(q)
