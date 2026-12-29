@@ -73,6 +73,11 @@ DAEMON_DEFAULTS = {
     "daemon_ping_sec": 30,
     "daemon_ws_url": WS_URL,
     "daemon_push_timeout_sec": 180,
+    "daemon_ws_flap_window_sec": 60,        # a connection closed sooner than this is a flap
+    "daemon_ws_flap_limit": 3,              # from this many flaps in a row: exponential backoff + subscription probing
+    "daemon_ws_backoff_cap_sec": 30,
+    "daemon_ws_probe_sec": 3,               # probing: a close this soon after a batch blames the batch
+    "daemon_ws_quarantine_sec": 1800,       # a subscription that closes the socket is not sent again for 30 min
 }
 
 
@@ -188,6 +193,7 @@ class LiveFeed(pm.Feed):
         self.state, self.cfg, self.clock, self.sleep = state, cfg, clock, sleep
         self.rest = rest or pm.post
         self.selecting = False
+        self.expired = set()          # outcome coins past expiry: their l2Book answers HTTP 500, never re-read
         self._cache = {}              # key -> (ts, value)
         self._weights = []            # (ts, weight) of REST calls in the last minute
         self._wlock = threading.Lock()
@@ -258,6 +264,10 @@ class LiveFeed(pm.Feed):
         out, need = {}, []
         fresh = self.cfg["daemon_book_fresh_sec"]
         for c in coins:
+            if c in self.expired:
+                hit = self._cache.get(("book", c))
+                out[c] = hit[1] if hit else None
+                continue
             b = self.state.book(c)
             if b and self.clock() - b["recv"] < fresh:
                 out[c] = pm.top(b)
@@ -304,19 +314,43 @@ class LiveFeed(pm.Feed):
 
 # ---------------------------------------------------------------- websocket connection
 class WSManager(threading.Thread):
-    """Keeps one websocket open: subscribes to the wanted coins, pings, reconnects with backoff."""
+    """Keeps one websocket open: subscribes to the wanted coins, pings, reconnects.
 
-    def __init__(self, url, on_text, log, ping_sec=30, connect=None):
+    Reconnect delay: 1 s while the socket is healthy. A close counts as a *flap* when the connection lived under
+    `flap_window` (60 s) or never opened; from the 3rd flap in a row (no connection surviving 60 s in between) the
+    delay backs off exponentially, 1, 2, 4 ... capped at 30 s, and the manager starts *probing*.
+
+    Probing (bisection): on each reconnect the manager first waits one `probe_sec` (3 s) window with no
+    subscriptions (a close then is not blamed on any), then sends the wanted subscriptions in batches, `probe_sec`
+    apart: first the ones already cleared, then the suspect set split in two halves, then the rest. A batch that survives
+    its probe window is cleared; a batch followed by a close inside its window becomes the new suspect set (and is
+    halved on the next connection). A suspect set of one is quarantined for `quarantine_sec` (30 min) and logged:
+    it is not sent again until the quarantine ends. Probing ends when every wanted subscription is cleared.
+    """
+
+    def __init__(self, url, on_text, log, ping_sec=30, connect=None, clock=time.time, wait=None,
+                 flap_window=60.0, flap_limit=3, backoff_cap=30.0, probe_sec=3.0, quarantine_sec=1800.0):
         super().__init__(name="hip4-ws", daemon=True)
         self.url, self.on_text, self.log, self.ping_sec = url, on_text, log, ping_sec
         self.connect_fn = connect or (lambda: WebSocket(url).connect())
+        self.clock = clock
+        self.stop_ev = threading.Event()
+        self.wait = wait or self.stop_ev.wait
+        self.flap_window, self.flap_limit, self.backoff_cap = flap_window, flap_limit, backoff_cap
+        self.probe_sec, self.quarantine_sec = probe_sec, quarantine_sec
         self.lock = threading.Lock()
         self.want, self.sent = set(), set()
         self.ws = None
-        self.stop_ev = threading.Event()
         self.connected = False
         self.reconnects = 0
         self.connected_at = 0.0
+        self.flaps = 0                 # closes in a row of connections that lived under flap_window
+        self.quarantine = {}           # sub -> quarantined until (clock)
+        self.probing = False
+        self.cleared = set()           # subs that survived a probe window in this probing episode
+        self.suspect = None            # set of subs one of which is (probably) closing the socket
+        self.queue = []                # batches still to send on this connection (probing)
+        self.inflight = None           # (sent_at, batch) of the last probed batch
 
     @staticmethod
     def msg(method, sub):
@@ -328,52 +362,145 @@ class WSManager(threading.Thread):
             self.want = set(subs)
             self._sync()
 
+    def active_quarantine(self):
+        now = self.clock()
+        for s in [s for s, until in self.quarantine.items() if until <= now]:
+            del self.quarantine[s]
+            self.log(f"websocket quarantine over: {s[0]} {s[1]} may be subscribed again")
+        return set(self.quarantine)
+
+    def target(self):
+        return self.want - self.active_quarantine()
+
+    def _send_batch(self, batch):
+        for s in sorted(batch):
+            self.ws.send(self.msg("subscribe", s)); self.sent.add(s)
+
     def _sync(self):
+        """Bring the live subscriptions in line with `want` (minus quarantined). Caller holds the lock."""
         if not self.connected or self.ws is None:
             return
         try:
-            for s in sorted(self.want - self.sent):
-                self.ws.send(self.msg("subscribe", s)); self.sent.add(s)
-            for s in sorted(self.sent - self.want):
+            tgt = self.target()
+            for s in sorted(self.sent - tgt):
                 self.ws.send(self.msg("unsubscribe", s)); self.sent.discard(s)
+            self.queue = [b & tgt for b in self.queue if b & tgt]
+            new = tgt - self.sent - set().union(*self.queue) - (self.inflight[1] if self.inflight else set())
+            if not new:
+                return
+            if self.probing:
+                self.queue.append(set(new))          # probed like the rest
+            else:
+                self._send_batch(new)
         except WSClosed:
             self.connected = False
 
+    def _plan(self):
+        """Batches for a probing connection: cleared, the two halves of the suspect set, the rest."""
+        tgt = self.target()
+        good = tgt & self.cleared
+        rest = tgt - good
+        sus = (self.suspect & rest) if self.suspect else set(rest)
+        other = rest - sus
+        ordered = sorted(sus)
+        half = (len(ordered) + 1) // 2
+        return [b for b in (good, set(ordered[:half]), set(ordered[half:]), other) if b]
+
+    def _probe_step(self, now):
+        """Probing: clear the in-flight batch once its window passed, then send the next one."""
+        if self.inflight and now - self.inflight[0] >= self.probe_sec:
+            self.cleared |= self.inflight[1]
+            self.inflight = None
+        if self.inflight is None:
+            if self.queue:
+                batch = self.queue.pop(0)
+                self._send_batch(batch)
+                self.inflight = (now, batch)
+            elif self.target() <= self.cleared | self.sent:
+                self.log(f"websocket probe done: {len(self.sent)} subscriptions cleared, "
+                         f"{len(self.active_quarantine())} quarantined")
+                self.probing, self.cleared, self.suspect = False, set(), None
+
+    def _on_close(self, lived):
+        """Book-keeping after a close; returns the delay before the next connect."""
+        now = self.clock()
+        if lived is not None and lived >= self.flap_window:
+            self.flaps = 0
+        self.flaps += 1
+        if self.probing and self.inflight is not None and now - self.inflight[0] < self.probe_sec:
+            batch = self.inflight[1]
+            if not batch:
+                self.log("websocket probe: closed with no subscriptions sent; not blaming any subscription")
+            elif len(batch) == 1:
+                s = next(iter(batch))
+                self.quarantine[s] = now + self.quarantine_sec
+                self.log(f"websocket quarantined {s[0]} {s[1]} for {self.quarantine_sec / 60:.0f} min: "
+                         "the socket closed right after subscribing to it")
+                self.suspect = None
+            else:
+                self.suspect = set(batch)
+                self.log(f"websocket probe: closed right after a batch of {len(batch)}; bisecting it")
+        self.inflight, self.queue = None, []
+        if self.flaps >= self.flap_limit:
+            if not self.probing:
+                self.log(f"websocket flapping ({self.flaps} closes within {self.flap_window:.0f}s): "
+                         "backing off and probing subscriptions in batches")
+                self.probing, self.cleared, self.suspect = True, set(), None
+            return min(self.backoff_cap, 2.0 ** (self.flaps - self.flap_limit))
+        return 1.0
+
     def run(self):
-        backoff = 1.0
         while not self.stop_ev.is_set():
+            lived = None
             try:
                 ws = self.connect_fn()
                 with self.lock:
                     self.ws, self.sent, self.connected = ws, set(), True
-                    self.connected_at = time.time()
-                    self._sync()
-                self.log(f"websocket connected ({len(self.want)} subscriptions)")
-                backoff = 1.0
-                last_ping = time.time()
+                    self.connected_at = self.clock()
+                    self.inflight, self.queue = None, []
+                    if self.probing:
+                        # canary: one probe window with no subscriptions, so a socket that closes on its own
+                        # (network, server restart) never gets a subscription blamed and quarantined
+                        self.queue = self._plan()
+                        self.inflight = (self.connected_at, set())
+                    else:
+                        self._sync()
+                self.log(f"websocket connected ({len(self.sent)} subscriptions"
+                         f"{', probing' if self.probing else ''})")
+                last_ping = self.clock()
                 while not self.stop_ev.is_set() and self.connected:
                     try:
                         self.on_text(ws.recv(timeout=1.0))
                     except socket.timeout:
                         pass
-                    if time.time() - last_ping >= self.ping_sec:
-                        ws.send(json.dumps({"method": "ping"})); last_ping = time.time()
+                    now = self.clock()
+                    if self.probing:
+                        with self.lock:
+                            self._probe_step(now)
+                    if now - self.connected_at >= self.flap_window:
+                        self.flaps = 0                   # a connection that lived a minute is healthy
+                    if now - last_ping >= self.ping_sec:
+                        ws.send(json.dumps({"method": "ping"})); last_ping = now
             except (WSClosed, OSError) as e:
                 if not self.stop_ev.is_set():
-                    self.log(f"websocket down: {type(e).__name__}: {str(e)[:120]}; reconnecting in {backoff:.0f}s")
+                    self.log(f"websocket down: {type(e).__name__}: {str(e)[:120]}")
             except Exception:
                 self.log("websocket handler error:\n" + traceback.format_exc()[-1500:])
             finally:
                 with self.lock:
+                    if self.ws is not None:
+                        lived = self.clock() - self.connected_at
                     self.connected = False
                     if self.ws is not None:
                         self.ws.close()
                     self.ws = None
             if self.stop_ev.is_set():
                 break
+            with self.lock:
+                delay = self._on_close(lived)
             self.reconnects += 1
-            self.stop_ev.wait(backoff)
-            backoff = min(backoff * 2, 30.0)
+            self.log(f"websocket reconnecting in {delay:.0f}s")
+            self.wait(delay)
 
     def stop(self):
         self.stop_ev.set()
@@ -383,7 +510,10 @@ class WSManager(threading.Thread):
             self.connected = False
 
     def status(self):
-        return dict(connected=self.connected, subs=len(self.sent), reconnects=self.reconnects)
+        with self.lock:
+            q = len(self.active_quarantine())
+        return dict(connected=self.connected, subs=len(self.sent), reconnects=self.reconnects, quarantined=q,
+                    probing=self.probing)
 
 
 # ---------------------------------------------------------------- saving to hip4-data
@@ -493,7 +623,11 @@ class Daemon:
         self.state = LiveState(cfg, clock)
         self.feed = LiveFeed(self.state, cfg, clock, rest=rest)
         self.run_fn = run_fn or pm.run
-        self.ws = ws if ws is not None else WSManager(cfg["daemon_ws_url"], self.on_text, self.log, cfg["daemon_ping_sec"])
+        self.ws = ws if ws is not None else WSManager(
+            cfg["daemon_ws_url"], self.on_text, self.log, cfg["daemon_ping_sec"],
+            flap_window=cfg["daemon_ws_flap_window_sec"], flap_limit=cfg["daemon_ws_flap_limit"],
+            backoff_cap=cfg["daemon_ws_backoff_cap_sec"], probe_sec=cfg["daemon_ws_probe_sec"],
+            quarantine_sec=cfg["daemon_ws_quarantine_sec"])
         self.pusher = pusher or Pusher(self.repo_dir, data_dir, self.log, timeout=cfg["daemon_push_timeout_sec"])
         self.stop = threading.Event()
         self.lock = threading.Lock()
@@ -502,7 +636,8 @@ class Daemon:
         self.last_top = {}             # oid -> (bid, ask) at that tick
         self.last_mid = {}             # perp -> mid at that tick
         self.selected = set()          # not-held markets the last selection kept
-        self.watch = {}                # oid -> spec of every market we stream (selected, held, resting)
+        self.watch = {}                # oid -> spec of every market we track (selected, held, resting)
+        self.expired = set()           # watched oids past expiry: never streamed (Hyperliquid drops the socket)
         self.next_select = self.next_report = self.next_health = 0.0
         self.stats = dict(ticks=0, light=0, saved=0, errors=0, fills=0, ticks_min=0)
         self.last = {}                 # last run() result
@@ -520,7 +655,7 @@ class Daemon:
             for kind, coin in events:
                 if is_outcome(coin):
                     oid = outcome_of(coin)
-                    if oid not in watch:
+                    if oid not in watch or oid in self.expired:
                         continue
                     if kind == "trade":
                         self.dirty.add(oid)              # a print: check it against our resting quotes
@@ -532,7 +667,8 @@ class Daemon:
                         continue
                     mid, old = (bid + ask) / 2, self.last_mid.get(coin)
                     if old and abs(mid / old - 1) * 1e4 >= self.cfg["daemon_perp_move_bps"]:
-                        self.dirty.update(o for o, s in watch.items() if s.get("underlying") == coin)
+                        self.dirty.update(o for o, s in watch.items()
+                                          if s.get("underlying") == coin and o not in self.expired)
 
     def due(self, now):
         thr = self.cfg["daemon_reprice_throttle_sec"]
@@ -559,9 +695,19 @@ class Daemon:
         finally:
             db.close()
 
-    def subscriptions(self, watch):
+    def is_expired(self, oid, spec, now=None):
+        exp = (spec or {}).get("expiry")
+        now = self.clock() if now is None else now
+        return oid in self.expired or (exp is not None and float(exp) <= now)
+
+    def subscriptions(self, watch, now=None):
+        """Websocket subscriptions for the watched markets. An expired (or settled) market's coins are never
+        subscribed: after expiry Hyperliquid answers its l2Book with HTTP 500 and closes a socket that streams it.
+        A held expired market stays in the watch (settlement still runs on it) but is read over REST only."""
         subs = set()
         for oid, spec in watch.items():
+            if self.is_expired(oid, spec, now):
+                continue
             subs |= {("l2Book", f"#{oid}0"), ("trades", f"#{oid}0"), ("trades", f"#{oid}1")}
             und = spec.get("underlying")
             if und:
@@ -572,12 +718,32 @@ class Daemon:
 
     def refresh_watch(self):
         watch = self.ledger_view()
-        subs = self.subscriptions(watch)
-        old = self.subscriptions(self.watch)
         with self.lock:
             self.watch = watch
-        self.state.drop({c for _, c in old - subs} - {c for _, c in subs})
+        self.check_expiry(force=True)
+
+    def check_expiry(self, now=None, force=False):
+        """Mark watched markets that passed their expiry, drop their coins from the stream at once (not at the next
+        selection tick), and push the subscription set. Returns the oids newly marked expired."""
+        now = self.clock() if now is None else now
+        with self.lock:
+            watch = dict(self.watch)
+            self.expired &= set(watch)                      # settled / gone: forget
+            newly = {o for o, s in watch.items() if o not in self.expired and self.is_expired(o, s, now)}
+            self.expired |= newly
+            for o in newly:
+                self.dirty.discard(o)
+        if not newly and not force:
+            return newly
+        for o in sorted(newly):
+            self.log(f"market #{o} expired ({utc(watch[o].get('expiry'))}): unsubscribing #{o}0/#{o}1")
+        subs = self.subscriptions(watch, now)
+        streamed = {c for _, c in subs}
+        dead = {f"#{o}{k}" for o in self.expired for k in (0, 1)}
+        self.feed.expired = dead
+        self.state.drop((set(self.state.books) | set(self.state.trades)) - streamed)
         self.ws.set_subs(subs)
+        return newly
 
     # --- one tick
     def tick(self, select=False, reports=False):
@@ -635,6 +801,7 @@ class Daemon:
         age = self.clock() - self.state.last_msg if self.state.last_msg else None
         push = self.pusher.last[1] if getattr(self.pusher, "last", None) else "none yet"
         self.log(f"health: ws={'up' if ws.get('connected') else 'DOWN'} subs={ws.get('subs', 0)} reconnects={ws.get('reconnects', 0)} "
+                 f"quarantined={ws.get('quarantined', 0)} expired={len(self.expired)} "
                  f"msgs={self.state.msgs} last_msg={'n/a' if age is None else f'{age:.0f}s'} ago "
                  f"ticks/min={self.stats['ticks_min']} saved={self.stats['saved']} errors={self.stats['errors']} "
                  f"status={r.get('status', 'n/a')} markets={r.get('markets', [])} quotes={len(r.get('quotes') or [])} "
@@ -648,6 +815,7 @@ class Daemon:
         """One pass of the loop; returns what it did ('select', 'light', or None)."""
         now = self.clock()
         did = None
+        self.check_expiry(now)
         if now >= self.next_select:
             reports = now >= self.next_report
             self.safe_tick(select=True, reports=reports)
