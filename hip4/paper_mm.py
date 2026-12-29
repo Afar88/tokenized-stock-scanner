@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """HIP-4 outcome-market PAPER market-maker: one run (stdlib only).
 
-Read-only: it calls Hyperliquid's public info API and nothing else. It holds no
-keys, signs nothing and never sends an order. Every quote and fill is pretend.
+Read-only on Hyperliquid: public info only, no wallet, signing or real orders.
+The optional headline guard sends public RSS titles to Gemini.
 
     python3 hip4/paper_mm.py --data-dir hip4-data [--config my.json]
 
@@ -34,6 +34,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mm_core as mc  # noqa: E402
 import grading as gr  # noqa: E402
 import market_rules as mr  # noqa: E402
+from headline_tripwire import Tripwire  # noqa: E402
 
 API = "https://api.hyperliquid.xyz/info"
 YEAR = 365 * 86400
@@ -54,6 +55,7 @@ CREATE TABLE IF NOT EXISTS positions(outcome INTEGER PRIMARY KEY, side TEXT, qty
 CREATE TABLE IF NOT EXISTS settlements(id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INT, ts REAL, outcome INT,
   yes_settle REAL, settle_px REAL, source TEXT, side TEXT, qty INT, avg REAL, payout REAL, fee REAL, realized REAL);
 CREATE TABLE IF NOT EXISTS skips(run_id INT, ts REAL, outcome INT, reason TEXT);
+CREATE TABLE IF NOT EXISTS headline_seen(link TEXT PRIMARY KEY, ts REAL, headline TEXT) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS run_markets(run_id INT, ts REAL, outcome INT, name TEXT, state TEXT, fair REAL,
   book_bid REAL, book_ask REAL, quotes TEXT, position TEXT, exposure REAL, reserved REAL, note TEXT);
 CREATE TABLE IF NOT EXISTS marks(run_id INT, ts REAL, outcome INT, S REAL, sigma_realized REAL, sigma_implied REAL,
@@ -208,12 +210,13 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
     os.makedirs(os.path.join(data_dir, "reports"), exist_ok=True)
     L = Ledger(os.path.join(data_dir, "hip4_paper.sqlite"))
     ev_path = os.path.join(data_dir, "events.jsonl")
-    now = now or time.time()
+    clock = time.time if now is None else lambda: now
+    now = clock()
     now_ms = int(now * 1000)
     events = []
 
     def ev(kind, **kw):
-        events.append(dict(ts=round(now, 3), kind=kind, **kw))
+        events.append(dict(ts=round(clock(), 3), kind=kind, **kw))
 
     if L.get("cash") is None:
         L.put("cash", cfg["capital_usd"]); L.put("peak_equity", cfg["capital_usd"]); L.put("pause_until", 0)
@@ -350,6 +353,33 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
         resting.setdefault(r[1], []).append(dict(id=r[0], outcome=r[1], side=r[2], px=r[3], remaining=r[4], purpose=r[5], placed_ms=r[6]))
     worked = {}      # oid -> per-market record (in working order); markets not here get every resting order cancelled
     stale = []
+    resting_specs = {oid: L.spec(oid)[0] for oid in resting}
+    underlyings = {spec["underlying"] for spec, _ in cands.values()}
+    underlyings.update(spec["underlying"] for spec in resting_specs.values() if spec)
+    tripwire = Tripwire(L, cfg, clock, ev, underlyings)
+    headline_blocks = set()
+
+    def skip(oid, why, key=None):
+        skip_reasons[key or why] = skip_reasons.get(key or why, 0) + 1
+        L.db.execute("INSERT INTO skips VALUES (?,?,?,?)", (run_id, now, oid, why))
+
+    def check_headlines(oid, spec):
+        pause = tripwire.check(spec["underlying"])
+        if not pause or oid in headline_blocks:
+            return
+        headline_blocks.add(oid)
+        until = datetime.fromtimestamp(pause["until"], timezone.utc)
+        ev("headline_pause", outcome=oid, underlying=spec["underlying"], **dict(pause, until=until.isoformat()))
+        text = f"{pause['headline']} — {pause['reason']}".replace("`", "'").replace("|", "/")
+        why = f"headline tripwire: opening quotes paused until {until:%Y-%m-%d %H:%M} UTC; `{text}`"
+        skip(oid, why, "headline tripwire")
+        note.append(f"#{oid} {why}")
+
+    # Resting markets may drop out of the ranking or fail another filter before we price them again.
+    for oid, spec in resting_specs.items():
+        if spec:
+            check_headlines(oid, spec)
+
     if not data_ok:
         status = "NO_DATA"; note.append("info API returned no outcomeMeta / ctx / mids; no quotes this run")
     elif dd in ("paused", "triggered"):
@@ -361,10 +391,6 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
         reserved = 0.0     # buying notional of the orders already kept / placed this run, all markets
         slots, evaluated = 0, 0
         rule_cache = {}
-
-        def skip(oid, why, key=None):
-            skip_reasons[key or why] = skip_reasons.get(key or why, 0) + 1
-            L.db.execute("INSERT INTO skips VALUES (?,?,?,?)", (run_id, now, oid, why))
 
         for oid in held + rest:
             is_held = oid in positions
@@ -444,7 +470,11 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
                 continue
             budget = max(0.0, min(cash - reserved, cfg.get("max_total_exposure_usd", cfg["capital_usd"]) - total_exp - reserved))
             want, notes = mc.desired_orders(spec, p, fv["fair"], w, b, budget, cfg, book_ok=bad is None)
-            if rule_block:
+            if want and oid not in headline_blocks:
+                check_headlines(oid, spec)
+            if oid in headline_blocks and not is_held:
+                continue
+            if rule_block or oid in headline_blocks:
                 want = [d for d in want if d["purpose"] == "reduce"]      # no top-up while a rule blocks opening
             if not is_held and not want:
                 skip(oid, "no quotes fit: " + ("; ".join(notes) or "none"), "no quotes fit the budget/caps")
@@ -458,12 +488,25 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
                                pos=p, want=want, keep=keep, place=place, notes=notes,
                                fair=dict(fair=fv["fair"], lo=fv["lo"], hi=fv["hi"], S=S, sigma=sig, s_real=s_real, s_imp=s_imp,
                                          w=w, bid=b.get("bid"), ask=b.get("ask"), fm=fm, wm=lp["width_mult"], vw=lp["vol_w"]))
+        # A later feed can flag an earlier market in a multi-asset story.
+        for oid, m in list(worked.items()):
+            if not m["want"] or oid in headline_blocks:
+                continue
+            check_headlines(oid, m["spec"])
+            if oid in headline_blocks:
+                if oid not in positions:
+                    del worked[oid]
+                else:
+                    m["want"] = [d for d in m["want"] if d["purpose"] == "reduce"]
+                    m["keep"], _, m["place"] = mc.reconcile(resting.get(oid, []), m["want"], cfg)
         if not worked:
             if stale:
                 status = "STALE"
             elif status == "OK":
                 status = "NO_MARKET"; note.append("no market passed the filters")
 
+    # A trade during the news checks cannot fill a quote we have not placed yet.
+    placed_ms = int(clock() * 1000)
     # cancel every resting order not kept; place the new ones
     kept_ids = {e["id"] for m in worked.values() for e, _ in m["keep"]}
     n_cancel = 0
@@ -487,7 +530,7 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
         for d in m["place"]:
             cur = L.db.execute("INSERT INTO orders(run_id, outcome, side, px, qty, remaining, purpose, placed_ms, status, fair, width, book_bid, book_ask, kept_runs, last_run_id)"
                                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,0,?)",
-                               (run_id, oid, d["side"], d["px"], d["qty"], d["qty"], d["purpose"], now_ms, "open", f_.get("fair"), f_.get("w"),
+                               (run_id, oid, d["side"], d["px"], d["qty"], d["qty"], d["purpose"], placed_ms, "open", f_.get("fair"), f_.get("w"),
                                 f_.get("bid"), f_.get("ask"), run_id))
             q = dict(outcome=oid, side=d["side"], px=d["px"], qty=d["qty"], purpose=d["purpose"], kept=False, order_id=cur.lastrowid)
             posted.append(q)
@@ -547,12 +590,15 @@ def run(data_dir, cfg, feed=None, now=None, log=print):
                                                 realized=realized_tot, unreal=unreal, fees=fees_tot, note=note, skips=top_skips,
                                                 dd=dd, outs=outs, posted=posted, kept=kept))
     L.db.close()
+    if tripwire.checked:
+        errors = sum(e["kind"] == "headline_error" for e in events)
+        log(f"headlines: assets={len(tripwire.checked)} calls={tripwire.calls} paused={len(headline_blocks)} errors={errors}")
     log(f"run {run_id}: {status} markets={list(worked)} new={quotes_posted} kept={len(kept)} fills={nfills} equity={equity:.4f}")
     return dict(run_id=run_id, status=status, market=chosen, markets=list(worked), quotes=resting_now, new_quotes=posted,
                 kept_quotes=kept, fills=nfills, equity=equity, skips=top_skips)
 
 
-RULE_KEYS = ("US hours", "earnings", "macro", "shock breaker", "calendar")
+RULE_KEYS = ("US hours", "earnings", "macro", "shock breaker", "calendar", "headline tripwire")
 
 
 def rule_check(L, feed, cfg, oid, spec, book, now, ev, cache):
@@ -654,7 +700,7 @@ def write_reports(L, data_dir, cfg, now, r):
     cap = cfg["capital_usd"]
     ts = datetime.fromtimestamp(now, timezone.utc)
     lines = [f"# HIP-4 paper market-maker: latest run", "",
-             f"Run {r['run_id']} at {ts:%Y-%m-%d %H:%M} UTC. **Paper only**: public data, no keys, no orders.", "",
+             f"Run {r['run_id']} at {ts:%Y-%m-%d %H:%M} UTC. **Paper only**: no wallet, no real orders.", "",
              f"- **Status:** {r['status']}",
              f"- **Markets worked:** {len(r['worked'])} of max {cfg['max_markets']}",
              f"- **Quotes resting:** {len(r['posted']) + len(r['kept'])} ({len(r['posted'])} new, {len(r['kept'])} kept from earlier runs)",
@@ -720,7 +766,7 @@ def write_day(L, data_dir, cfg, day):
     quotes = sum(x[10] or 0 for x in runs)
     total = eq1 - cap
     L_ = [f"# HIP-4 paper market-maker: {day} (UTC)", "",
-          "Paper only (public Hyperliquid data, no keys, no orders). One row per run; when a run works several "
+          "Paper only (public Hyperliquid data, no wallet, no real orders). One row per run; when a run works several "
           "markets, the Market, Fair, Quote and Book cells list them in the same order, joined by \" / \".", "",
           "## Day summary", "",
           f"- **Runs:** {len(runs)}; new quotes posted {quotes}; fills {len(fills)}; settlements {len(sets)}",

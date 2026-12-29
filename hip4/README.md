@@ -1,8 +1,8 @@
 # HIP-4 paper market-maker
 
 A **paper** market-maker for Hyperliquid HIP-4 outcome (prediction) markets. Stdlib Python only.
-It reads Hyperliquid's public info API (`https://api.hyperliquid.xyz/info`) and nothing else:
-no keys, no wallet, no signing, no real orders, no posts. Every quote and fill is pretend.
+It reads Hyperliquid's public info API (`https://api.hyperliquid.xyz/info`), public earnings data
+and, optionally, news headlines. No wallet, signing or real orders. Every quote and fill is pretend.
 
 It follows the rules from the research study (28 Dec 2026): no riskless arbitrage exists on HIP-4
 (YES and NO share one merged book), so the only plausible strategy is quoting price-threshold
@@ -17,9 +17,10 @@ measure, on paper, whether quoting survives adverse selection.
 | `paper_mm.py` | One run: reads live data, checks fills, settles, re-quotes, writes the ledger and reports |
 | `data_branch.sh` | Restore / save the `hip4-data` orphan branch (one parentless snapshot commit per run) |
 | `market_rules.py` | Market-type trading rules: US hours + NYSE calendar, earnings blackout, macro-release table, shock breaker |
+| `headline_tripwire.py` | Keyless RSS feeds, Gemini classification and temporary pauses on opening quotes |
 | `grading.py` | Self-grading (markouts, calibration) and gated, bounded auto-tuning; the "Self-grading" report section |
-| `tests/test_hip4_mm.py`, `tests/test_grading.py`, `tests/test_market_rules.py` | Offline tests with fake data |
-| `../.github/workflows/hip4-paper.yml` | `workflow_dispatch` only; an outside cron-job.org timer calls it every ~10 minutes |
+| `tests/` | Offline tests with fake market data, RSS and Gemini responses |
+| `../.github/workflows/hip4-paper.yml` | Offline PR tests and paper runs dispatched by an outside cron-job.org timer every ~10 minutes |
 
 ## Rules (all in `DEFAULT_CONFIG`, override with `--config my.json`)
 
@@ -110,6 +111,36 @@ turns them all off; every window below is a config key.
   median of our snapshots of it over the last 2h (at least 3), opening quotes on that market stop for 30 min
   (`shock_*` keys). Logged as a `shock_breaker` event; active pauses are listed on the report's "Trading rules" line.
 
+## Headline tripwire
+
+Set `GEMINI_API_KEY` as a GitHub Actions repository secret (or in the environment for a local run).
+Use a [free-tier Gemini API project](https://ai.google.dev/gemini-api/docs/pricing#gemini-3.5-flash-lite).
+Without a key the guard quietly skips all network calls. Never put a key in the JSON config.
+
+Each run checks resting markets and markets about to get a quote. It searches Google News RSS by
+asset name and ticker (ticker alone for unmapped assets), plus [CoinDesk RSS](https://www.coindesk.com/arc/outboundfeeds/rss/)
+for crypto. Only matching titles published in the last hour qualify. The bot sends the public title and
+asset, not article bodies, positions or orders, to `gemini-3.5-flash-lite` for a structured JSON judgment.
+
+| `--config` key | Default | Effect |
+|---|---:|---|
+| `headline_tripwire_enabled` | `true` | Independent of `rules_enabled`; set to `false` to bypass the guard |
+| `headline_min_confidence` | `0.7` | Pause only for `market_moving: true` at or above this confidence |
+| `headline_pause_min` | `60` | Pause from detection, not publication; a new flag can extend it |
+| `headline_max_calls` | `10` | Total Gemini attempts per run, shared across assets, newest titles first |
+
+SQLite records links in `headline_seen` when submitted, even on a failed call. For a title naming multiple
+candidate or resting assets, one call requests an array of separate verdicts, one per matching ticker.
+Duplicates never restart a pause. Unsent items can be considered next run while still fresh. Pauses persist in `state` by
+underlying so another strike on the same asset cannot bypass one. A pause cancels resting openings
+and blocks new openings and top-ups, **not closing quotes**. The `headline_pause` event and
+`headline tripwire` skip in `reports/latest.md` include the title, reason and UTC deadline.
+
+RSS and Gemini requests time out after 10 seconds. An unavailable feed is skipped; invalid JSON, rate
+limits and other Gemini errors stop further classification for that run. `headline_error` records the
+source and error type, not the request or response. The paper run continues; existing pauses still expire
+on their original deadlines. A per-run cap does not guarantee daily free quota.
+
 ## Self-grading and auto-tuning (`grading.py`)
 
 Runs at the end of every run (an error there is logged as `grading_error` and never stops the run).
@@ -133,7 +164,7 @@ Runs at the end of every run (an error there is logged as `grading_error` and ne
 ## Output (branch `hip4-data`)
 
 - `hip4_paper.sqlite`: `runs`, `run_markets` (one row per market worked per run), `orders` (`kept_runs` counts the
-  runs an order was kept), `fills`, `positions`, `settlements`, `marks`, `skips`, `markets`, `state`. Older ledgers
+  runs an order was kept), `fills`, `positions`, `settlements`, `marks`, `skips`, `markets`, `headline_seen`, `state`. Older ledgers
   are migrated in place on open (new columns and tables added, nothing reset; `state.schema_version` = 3). Grading
   tables: `fill_grades`, `markouts`, `market_outcomes`, `calibration`, `tuning_changes`; `state.learning` holds the
   learned parameters.
@@ -153,6 +184,8 @@ python3 hip4/paper_mm.py --data-dir /tmp/hip4-data     # one paper run against l
 
 GitHub: Actions -> **HIP-4 paper market-maker** -> Run workflow, or
 `POST /repos/Afar88/tokenized-stock-scanner/actions/workflows/hip4-paper.yml/dispatches` with `{"ref":"main"}`.
+Pull requests run only offline tests, without secrets. A manual run on a feature branch uses that
+branch's code and a copy of the current ledger. Only dispatches on `main` save back to `hip4-data`.
 
 ## Caveats
 

@@ -122,6 +122,11 @@ DEFAULT_CONFIG = {
     "shock_spread_lookback_min": 120,       # median of our snapshots of this book over the last 2h ...
     "shock_spread_min_samples": 3,          # ... needing at least 3 of them
     "shock_pause_min": 30,                  # opening quotes off on that market for 30 min
+    # Optional RSS + Gemini guard, independent of the calendar and shock rules.
+    "headline_tripwire_enabled": True,
+    "headline_min_confidence": 0.7,
+    "headline_pause_min": 60,
+    "headline_max_calls": 10,               # shared across all markets, including failed calls
 }
 
 SKIP_TYPES_PREFIX = ("template:sports", "template:priceTouch", "template:scalarPrice",
